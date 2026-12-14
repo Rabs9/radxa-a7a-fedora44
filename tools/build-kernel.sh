@@ -8,7 +8,7 @@ set -euo pipefail
 # the project directory: this script lives in tools/
 P=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 W=$P/work; M=$P/mirror; OUT=$P/output; PAY=$OUT/payload
-export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- KBUILD_BUILD_USER="${A7A_KBUILD_USER:-$(id -un)}" KBUILD_BUILD_HOST=a7a-fedora
+export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- KBUILD_BUILD_USER="${A7A_KBUILD_USER:-builder}" KBUILD_BUILD_HOST=a7a-fedora
 # every build gets its own release string (6.6.98-a7a.<stamp>): kernel, DTB dir and modules install side by side,
 # a7a-extlinux/the RPM keep the previous kernel as the fallback entry (a same-release build overwrote it in place).
 # Setting LOCALVERSION in the environment also stops setlocalversion appending "+". A7A_LOCALVERSION overrides.
@@ -18,8 +18,20 @@ export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- KBUILD_BUILD_USER="${A7A_KBUI
 A7A_PVR=${A7A_PVR:-0}
 export LOCALVERSION=${A7A_LOCALVERSION:--a7a$([ "$A7A_PVR" = 1 ] && echo pvr).$(date +%Y%m%d%H%M)}
 # GPU clock the shipped DTB boots at (MHz). The mirror's board tree says 1200, which is not stable on this silicon
-# (docs/GPU-TQ-FAULT-2026-09-07.md); 1008 validated 2026-09-09 (clock-ceiling.sh: 4 rounds x 16 cases, 0 resets, plus two days of desktop use), 600 proven; 1200 @ 920 mV untested.
-A7A_GPU_MHZ=${A7A_GPU_MHZ:-1008}
+# (docs/GPU-TQ-FAULT-2026-09-07.md); 1008 validated 2026-09-09 (clock-ceiling.sh: 4 rounds x 16 cases, 0 resets, plus two days of desktop use), 600 proven.
+# 1296 @ 1040 mV validated 2026-11-27 on the DDK kernel (glmark2 + 10 min load, 0 HWR, peak 38 C; 1392 @ 1150 froze/artifacted).
+# A7A_GPU_MV is the GPU rail (DCDC4, the GPU's own) the DTB holds it at: its regulator-min-microvolt, as a7a-clock gpu does.
+# 2026-12-06, Vice City with NSI 800 (the real test: 1296 had passed glmark2 and froze the game): 1104 and 1152 @ 920 mV
+# held, 1200 @ 960 held but gave nothing visible (the game is CPU- and SD-bound, the GPU ~23 % busy): 1152 @ 920.
+A7A_GPU_MHZ=${A7A_GPU_MHZ:-1152}
+A7A_GPU_MV=${A7A_GPU_MV:-920}
+# the AXP8191's DCDC4 makes 10 mV steps up to 1200 mV and 20 mV steps from 1220 to 1540: a value off those steps cannot
+# be set, the regulator fails to register and the GPU has no rail (review 2026-11-30)
+# (a leading zero would pass as decimal here and reach the tree as octal: ^[1-9])
+[[ "$A7A_GPU_MHZ" =~ ^[1-9][0-9]{2,3}$ ]] || { echo "A7A_GPU_MHZ=$A7A_GPU_MHZ is not a clock in MHz"; exit 1; }
+{ [[ "$A7A_GPU_MV" =~ ^[1-9][0-9]*$ ]] && { { [ "$A7A_GPU_MV" -ge 500 ] && [ "$A7A_GPU_MV" -le 1200 ] && [ $((A7A_GPU_MV % 10)) = 0 ]; } \
+  || { [ "$A7A_GPU_MV" -gt 1200 ] && [ "$A7A_GPU_MV" -le 1540 ] && [ $(((A7A_GPU_MV - 1200) % 20)) = 0 ]; }; }; } \
+  || { echo "A7A_GPU_MV=$A7A_GPU_MV is not a DCDC4 voltage (500-1200 in 10 mV steps, 1220-1540 in 20 mV steps)"; exit 1; }
 export CCACHE_DIR=$P/work/ccache; mkdir -p "$CCACHE_DIR"
 T0=$(date +%s); step() { echo "== [$(date +%H:%M:%S)] $*"; }
 cd "$W"
@@ -50,6 +62,14 @@ done
 # the two Radxa fixes must be in the trees whatever the loops above printed (a patch file missing from the checkout
 # makes its loop a silent no-op)
 grep -q 'buf--;' "$W/allwinner-bsp-1.4.8/drivers/drm/sunxi_device/hardware/lowlevel_hdmi20/dw_i2cm.c" || { echo "bsp: the HDMI DDC retry fix (tools/patches/0006) is not in dw_i2cm.c"; exit 1; }
+# patch 0007 v4 (the A76 PLL limit read from the device tree): the loop above calls any patch that does not apply
+# "already applied", so a tree with v3 or a half-applied v4 would build a kernel that claims 2600 and runs 2236
+grep -q '"a7a,cpu-b-max-mhz"' "$W/allwinner-bsp-1.4.8/drivers/clk/sunxi-ng/ccu-sun60iw2-cpupll.c" \
+  && grep -q 'a7a_cpupll_cap_prepare(pdev->dev.of_node' "$W/allwinner-bsp-1.4.8/drivers/clk/sunxi-ng/ccu-sun60iw2-cpupll.c" \
+  || { echo "bsp: patch 0007 v4 (the CPU PLL limit from the device tree) is not in ccu-sun60iw2-cpupll.c"; exit 1; }
+# the fan curve's steps switch with their hysteresis (tools/patches/kernel/0002): without it the fan hunts
+grep -q 'a7a: one step of a fan curve' "$W/kernel-6.6/drivers/thermal/gov_step_wise.c" \
+  || { echo "kernel: the step_wise fan-curve fix (tools/patches/kernel/0002) is not in drivers/thermal/gov_step_wise.c"; exit 1; }
 grep -qF 'kfree_rcu(rcu_dereference_protected(inet->inet_opt, 1), rcu)' "$W/kernel-6.6/net/ipv4/af_inet.c" \
   && grep -qF 'kfree_rcu(rcu_dereference_protected(inet_rsk(req)->ireq_opt, 1), rcu)' "$W/kernel-6.6/net/ipv4/tcp_ipv4.c" \
   || { echo "kernel: the ipv4 inet_opt/ireq_opt fix (tools/patches/kernel/0001) is not in net/ipv4"; exit 1; }
@@ -60,7 +80,11 @@ cp "$M/configs/sun60iw2p1-cpu-vf-overclocked.dtsi" "$DTS/sun60iw2p1-cpu-vf.dtsi"
 cp "$M/configs/board-overclocked.dts"              "$DTS/sun60i-a733-cubie-a7a.dts"
 grep -q 'clk_rate = <1200000000>;' "$DTS/sun60i-a733-cubie-a7a.dts" || { echo "board dts: expected the GPU clk_rate = <1200000000> line"; exit 1; }
 sed -i "s/clk_rate = <1200000000>;/clk_rate = <${A7A_GPU_MHZ}000000>;/" "$DTS/sun60i-a733-cubie-a7a.dts"
-step "GPU clock in the board DTB: $A7A_GPU_MHZ MHz (A7A_GPU_MHZ), release suffix $LOCALVERSION"
+[ "$(sed -n '/reg_dcdc4: dcdc4 {/,/};/p' "$DTS/sun60i-a733-cubie-a7a.dts" | grep -c 'regulator-min-microvolt = <500000>;')" = 1 ] \
+  || { echo "board dts: expected regulator-min-microvolt = <500000> in the reg_dcdc4 block"; exit 1; }
+sed -i "/reg_dcdc4: dcdc4 {/,/};/ s/regulator-min-microvolt = <500000>;/regulator-min-microvolt = <${A7A_GPU_MV}000>;/" "$DTS/sun60i-a733-cubie-a7a.dts"
+grep -q 'a7a,cpu-b-max-mhz = <2600>;' "$DTS/sun60i-a733-cubie-a7a.dts" || { echo "board dts: expected the A76 PLL limit a7a,cpu-b-max-mhz = <2600>"; exit 1; }
+step "GPU in the board DTB: $A7A_GPU_MHZ MHz @ $A7A_GPU_MV mV (A7A_GPU_MHZ, A7A_GPU_MV); A76 PLL limit 2600 MHz; release suffix $LOCALVERSION"
 # The mirror's SoC tree has the two CPU zones on each other's sensor: ths 0 is the little cluster and ths 3 the big one
 # (the idle zones' ths 5/6 read the same two sensors the right way round), so each cluster's 80 degC trip watched the
 # other cluster. Radxa's fix is allwinner-bsp 6b877c3c5a; measured on the board 2026-11-15: six little cores loaded

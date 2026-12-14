@@ -3,18 +3,20 @@
 # minus what is his. The system that is proven on the board is the one on his card (Fedora 44 with the updates of
 # 2026-09-07, the a7a packages, the vendor GPU userspace); an image assembled from Fedora's download is a different
 # set of packages (docs/RADXA-SYNC-2026-11-15.md, section 13).
-#   tools/master-image.sh <backup image under output/backups> <standard|oc> [size_gb]
+#   [A7A_KERNEL_RPMS="<kernel package under output/rpms> ..."] tools/master-image.sh <backup image under output/backups> <standard|oc> [size_gb]
+#     (A7A_KERNEL_RPMS: builds that take the place of the card's kernel packages, one per package name; see below)
 #     -> output/a7a-fedora-44-kde-<date>-<variant>.img (+ .sha256 .kernel .rpms .build .packages)
 #        output/master-work/<variant>/: filter.rules (the rules that were used); the lists of what no package accounts
 #        for (unowned-files.txt, unowned-dirs.txt, ghost-files.txt, unverified-files.txt, changed-files.txt,
 #        rpm-verify.txt); canaries.txt (mode 600: strings of the owner's) and canary-report.txt (mode 600: where any
 #        of them was seen)
 # Two variants of the same system, as the owner's Debian release has them (a7a-standard and a7a-maximum there). They
-# differ in the boot firmware, that is in the memory clock, and in nothing else of the system: the device trees
-# (CPU operating points to 2800/3000 MHz), the kernels and the clock panel (a7a-clock) are the same.
-#   oc        the card as it runs: its boot0 (the owner's recipe "lab-V": memory at 2136 MHz, VDD2 1120 mV);
+# differ in the boot firmware (the memory clock) and in the device tree the boot menu points at; the kernels and the
+# clock panel (a7a-clock) are the same.
+#   oc        the card as it runs: its boot0 (the owner's recipe "lab-V": memory at 2136 MHz, VDD2 1120 mV) and the
+#             kernel package's device tree (A76 2600 / A55 2184 MHz, GPU 1152 MHz: measured on the board 2026-11-27 and 12-06);
 #   standard  the boot0 of his standard image ("lab-E": memory at 2040 MHz): output/sd-firmware-region-standard.img,
-#             the first 16 MiB of the published a7a-standard image.
+#             the first 16 MiB of the published a7a-standard image; the vendor's clocks (tools/standard-dtb.sh).
 # Both without the memory-training result of his board (the "bootpara" block: a card that has never booted has zeros
 # there and trains at its first boot). /etc/a7a-image-variant says which image a system came from; the clock panel
 # takes its memory target from it.
@@ -127,6 +129,46 @@ for f in "$S"/boot/vmlinuz-*; do k=${f##*/vmlinuz-}
 done
 case " $KEEP " in *" $REL_DEF "*) ;; *) echo "the card's default kernel $REL_DEF is owned by no package: this script keeps packaged kernels only"; exit 1 ;; esac
 echo "default kernel $REL_DEF; kept:$KEEP; left behind:${DROP:- none}"
+# A7A_KERNEL_RPMS="<kernel package> ...": kernel packages under output/rpms that take the place of the card's, one for
+# each kernel package name the card has (kernel-a7a, kernel-a7apvr). The card's builds carry the build machine's user
+# in their build stamp (/proc/version) and its home directory in their WiFi modules (the paths of the sources); the
+# same sources built again without either (2026-12-13) go in instead, and the default stays with its package name.
+KSWAP_NEW=(); KSWAP_OLD=(); OLD_REL=""
+if [ -n "${A7A_KERNEL_RPMS:-}" ]; then
+  declare -A NEWPKG=() USED=()
+  for f in $A7A_KERNEL_RPMS; do
+    f=$(readlink -m "$f")
+    case "$f" in "$OUT"/rpms/*.aarch64.rpm) ;; *) echo "A7A_KERNEL_RPMS: $f is not a package under $OUT/rpms"; exit 1 ;; esac
+    [ -f "$f" ] || { echo "A7A_KERNEL_RPMS: no such package: $f"; exit 1; }
+    n=$(rpm -qp --qf '%{NAME}' "$f" 2>/dev/null || true)
+    case "$n" in kernel-a7a|kernel-a7apvr) ;; *) echo "A7A_KERNEL_RPMS: $f is not a kernel-a7a or kernel-a7apvr package"; exit 1 ;; esac
+    [ "$(rpm -qp --qf '%{BUILDHOST}' "$f")" = a7a-fedora ] || { echo "A7A_KERNEL_RPMS: $f names another build host"; exit 1; }
+    # the point of the change: a build from before 2026-12-13 has the same build host and still names the user
+    hit=$(rpm2cpio "$f" | /usr/bin/grep -a -o -F -e "/home/$(id -un)/" -e "($(id -un)@" | LC_ALL=C sort -u | tr '\n' ' ' || true)
+    [ -z "$hit" ] || { echo "A7A_KERNEL_RPMS: $f still names the build machine's user ($hit): a build from before 2026-12-13?"; exit 1; }
+    [ -z "${NEWPKG[$n]:-}" ] || { echo "A7A_KERNEL_RPMS: two $n packages"; exit 1; }
+    NEWPKG[$n]=$f
+  done
+  NEWKEEP=""; NEWDEF=""; KDEF_RPM=""
+  for k in $KEEP; do
+    # (two builds of one release can be installed side by side: each owner goes)
+    owners=$(rpm --root "$S" -qf --qf '%{NAME} %{NEVRA}\n' "/boot/vmlinuz-$k")
+    n=$(awk '{print $1}' <<< "$owners" | LC_ALL=C sort -u)
+    [ "$(wc -l <<< "$n")" = 1 ] || { echo "the card's kernel $k belongs to packages of different names: $(tr '\n' ' ' <<< "$owners")"; exit 1; }
+    f=${NEWPKG[$n]:-}; [ -n "$f" ] || { echo "A7A_KERNEL_RPMS: nothing takes the place of the card's $(awk '{print $2}' <<< "$owners" | tr '\n' ' ')"; exit 1; }
+    nk=$(rpm -qpl "$f" | sed -n 's|^/boot/vmlinuz-||p')
+    [ -n "$nk" ] && [ "$(wc -w <<< "$nk")" = 1 ] || { echo "$f: not one /boot/vmlinuz-<release> in it"; exit 1; }
+    case " $KEEP " in *" $nk "*) echo "A7A_KERNEL_RPMS: $nk is on the card already"; exit 1 ;; esac
+    while read -r _ nevra; do KSWAP_OLD+=("$nevra"); done <<< "$owners"
+    OLD_REL="$OLD_REL $k"
+    [ "$k" != "$REL_DEF" ] || { NEWDEF=$nk; KDEF_RPM=$f; }
+    case " $NEWKEEP " in *" $nk "*) ;; *) NEWKEEP="$NEWKEEP $nk"; KSWAP_NEW+=("$f") ;; esac
+    USED[$n]=1
+  done
+  for n in "${!NEWPKG[@]}"; do [ -n "${USED[$n]:-}" ] || { echo "A7A_KERNEL_RPMS: the card has no $n for ${NEWPKG[$n]##*/} to replace"; exit 1; }; done
+  KEEP=$NEWKEEP; REL_DEF=$NEWDEF
+  echo "the card's kernels give way to today's builds: ${KSWAP_OLD[*]} -> ${KSWAP_NEW[*]##*/}; default kernel now $REL_DEF"
+fi
 # the DSU clock modules must exist for each kept kernel, built for exactly that release, and so must its set of exFAT,
 # ISO 9660 and uinput modules (empty for a kernel that has the three itself; the steps that install them say why);
 # looked at here, before the half hour of copying
@@ -146,7 +188,8 @@ for k in $KEEP; do
 done
 { cat "$P/tools/master-filter.rules"; echo
   echo "# -- appended by tools/master-image.sh: kernels, modules and device trees of $(basename "$SRC") that no package owns"
-  for k in $DROP; do echo "- /boot/vmlinuz-$k"; done
+  # (what an install of a 7.x trial kernel put beside it in /boot too: 2026-12-10 the audit found 13 config files)
+  for k in $DROP; do echo "- /boot/vmlinuz-$k"; echo "- /boot/config-$k"; echo "- /boot/System.map-$k"; echo "- /boot/initramfs-$k.img"; done
   for d in "$S"/usr/lib/modules/* "$S"/usr/lib/linux-image-*; do [ -e "$d" ] || continue
     rpm --root "$S" -qf "${d#"$S"}" >/dev/null 2>&1 || echo "- ${d#"$S"}"; done
 } > "$WORK/filter.rules"
@@ -175,6 +218,8 @@ rm -f "$B" "$REJECTED"; truncate -s "${SIZE_GB}G" "$B"
 # (two copies: sectors 256-291 and 2064-2099) and in bootpara only, each boot0 must carry a valid checksum and the
 # memory clock its variant promises, and bootpara is emptied.
 BP=24496; BPN=8
+# (the CPU and GPU clocks the image's text names come from the device tree its boot menu points at: "boot menu: the
+# <variant> image's device trees", below)
 case "$VARIANT" in oc) FWU=$FW; RAM=2136 ;; standard) FWU=$FWS; RAM=2040 ;; esac
 rc=0; cmp -l -i 17408 -n $((16777216 - 17408)) "$FWU" "$FW" > "$WORK/firmware.cmp" || rc=$?; [ "$rc" -le 1 ] || { echo "cmp of the firmware files failed"; exit 1; }
 odd=$(awk '{s = int(($1 + 17408 - 1) / 512); if (!((s >= 256 && s <= 291) || (s >= 2064 && s <= 2099) || (s >= BP && s < BP + BPN))) n++} END {print n + 0}' BP=$BP BPN=$BPN "$WORK/firmware.cmp")
@@ -244,6 +289,35 @@ $PRIV chroot-run mroot "sha256sum -c --quiet -" < "$WORK/tools.sha256" \
   || { echo "after the install the image does not hold the files of the a7a tool packages (above)" >&2; exit 1; }
 echo "the tools in the image are the files of this tree ($(wc -l < "$WORK/tools.sha256") files of the a7a packages)"
 
+if [ ${#KSWAP_NEW[@]} -gt 0 ]; then
+step "today's kernel builds in place of the card's (A7A_KERNEL_RPMS): ${KSWAP_NEW[*]##*/}"
+# installed as on a board (the packages' %post adds each boot entry; A7A_DEFAULT=1 makes the default's the default),
+# then the card's taken out (their %postun drops their entries). A module directory of theirs that holds files no
+# package owns (an extra/a7a of an earlier image) goes with them; so do their DSU pairs, made anew further down.
+rm -rf "$OUT/image-kernels"; mkdir -p "$OUT/image-kernels"; cp "${KSWAP_NEW[@]}" "$OUT/image-kernels/"
+$PRIV copy-dir "$OUT/image-kernels" mroot var/tmp/a7a-kernels
+OTHERS=""; for f in "${KSWAP_NEW[@]}"; do [ "$f" = "$KDEF_RPM" ] || OTHERS="$OTHERS /var/tmp/a7a-kernels/${f##*/}"; done
+$PRIV chroot-run mroot "A7A_DEFAULT=1 dnf install -y --disablerepo='*' /var/tmp/a7a-kernels/${KDEF_RPM##*/} > /var/tmp/a7a-dnf-k.log 2>&1 || { tail -25 /var/tmp/a7a-dnf-k.log; exit 1; }
+if [ -n '$OTHERS' ]; then dnf install -y --disablerepo='*' $OTHERS > /var/tmp/a7a-dnf-k.log 2>&1 || { tail -25 /var/tmp/a7a-dnf-k.log; exit 1; }; fi
+for p in ${KSWAP_OLD[*]}; do ! rpm -q \$p > /dev/null || dnf remove -y --disablerepo='*' \$p > /var/tmp/a7a-dnf-k.log 2>&1 || { tail -25 /var/tmp/a7a-dnf-k.log; exit 1; }; done
+for p in ${KSWAP_OLD[*]}; do ! rpm -q \$p > /dev/null || { echo \"\$p is still installed\"; exit 1; }; done
+for k in $OLD_REL; do
+  for p in /boot/vmlinuz-\$k /usr/lib/linux-image-\$k /usr/lib/linux-image-\$k-standard; do [ ! -e \$p ] || { echo \"\$p is still there\"; exit 1; }; done
+  if [ -e /usr/lib/modules/\$k ]; then ! rpm -qf /usr/lib/modules/\$k > /dev/null 2>&1 || { echo \"a package still owns /usr/lib/modules/\$k\"; exit 1; }; rm -rf /usr/lib/modules/\$k; fi
+  rm -rf /usr/local/lib/a7a/dsu/\$k
+done
+rm -rf /var/tmp/a7a-kernels /var/tmp/a7a-dnf-k.log
+rpm -q --qf '%{NEVRA} %{BUILDHOST}\n' kernel-a7a kernel-a7apvr 2>/dev/null | grep -v 'is not installed'; /usr/local/bin/a7a-extlinux list" \
+  || { echo "today's kernels could not take the place of the card's (above)"; exit 1; }
+rm -rf "$OUT/image-kernels"
+[ "$(sed -n 's/^default  *//p' "$ROOT/boot/extlinux/extlinux.conf")" = "fedora-$REL_DEF" ] || { echo "after the kernel change the boot menu does not default to fedora-$REL_DEF"; exit 1; }
+# (dnf only warns when a %post fails: each new kernel must have its entry, not only the default)
+for k in $KEEP; do
+  awk -v l="fedora-$k" '$1 == "label" && $2 == l {f = 1} END {exit !f}' "$ROOT/boot/extlinux/extlinux.conf" \
+    || { echo "after the kernel change the boot menu has no entry fedora-$k"; exit 1; }
+done
+fi
+
 step "the card's kernels and Mesa driver, their packages without the build machine's name"
 # They stay as the card has them (proven on the board), but their packages, built before 2026-11-16, name this
 # machine as their build host, and the image's package database would carry that. tools/rewrap-rpm.sh made the same
@@ -305,14 +379,48 @@ while :; do find / -xdev -type d -empty 2>/dev/null | LC_ALL=C sort | LC_ALL=C c
 rm -f /var/tmp/a7a-empty-before; echo "$n directories that the removed packages left behind, empty, swept"' || { echo "the sweep of empty directories failed"; exit 1; }
 echo "$(wc -l < "$WORK/removed-packages.txt") packages removed ($WORK/removed-packages.txt)"
 
-step "boot menu: only entries whose kernel is in the image"
+# (the device trees count too: the copies `a7a-clock gpu` makes, linux-image-gpu<MHz>v<mV>, belong to no package and
+# stay out of the image, while their entries name a packaged kernel; review 2026-12-01)
+step "boot menu: only entries whose kernel and device trees are in the image"
 $PRIV chroot-run mroot '/usr/local/bin/a7a-extlinux list | while read -r a b c d e; do
-  if [ "$a" = "*" ]; then label=$b; linux=$d; else label=$a; linux=$c; fi
-  [ -e "$linux" ] || /usr/local/bin/a7a-extlinux remove "$label"
+  if [ "$a" = "*" ]; then label=$b; linux=$d; fdt=$e; else label=$a; linux=$c; fdt=$d; fi
+  { [ -e "$linux" ] && { [ -z "$fdt" ] || [ -d "$fdt" ]; }; } || /usr/local/bin/a7a-extlinux remove "$label"
 done; echo "--"; /usr/local/bin/a7a-extlinux list'
-$PRIV chroot-run mroot '/usr/local/bin/a7a-extlinux list | while read -r a b c d e; do if [ "$a" = "*" ]; then linux=$d; else linux=$c; fi; [ -e "$linux" ] || echo "$linux"; done' > "$WORK/menu-missing.txt"
-[ ! -s "$WORK/menu-missing.txt" ] || { echo "boot entries name kernels that are not in the image: $(tr '\n' ' ' < "$WORK/menu-missing.txt")"; exit 1; }
+$PRIV chroot-run mroot '/usr/local/bin/a7a-extlinux list | while read -r a b c d e; do if [ "$a" = "*" ]; then linux=$d; fdt=$e; else linux=$c; fdt=$d; fi; [ -e "$linux" ] || echo "$linux"; [ -z "$fdt" ] || [ -d "$fdt" ] || echo "$fdt"; done' > "$WORK/menu-missing.txt"
+[ ! -s "$WORK/menu-missing.txt" ] || { echo "boot entries name kernels or device trees that are not in the image: $(tr '\n' ' ' < "$WORK/menu-missing.txt")"; exit 1; }
 [ "$(sed -n 's/^default  *//p' "$ROOT/boot/extlinux/extlinux.conf")" = "fedora-$REL_DEF" ] || { echo "the boot menu does not default to fedora-$REL_DEF"; exit 1; }
+
+# oc: the kernel package's own trees (the measured clocks, patch 0007's A76 PLL limit, the fan curve); standard: the
+# trees the kernel packages ship beside them since 2026-12-01 (/usr/lib/linux-image-<release>-standard/: the vendor's
+# clocks and cooling, tools/standard-dtb.sh --payload). Until then the standard image booted the package's trees too
+# and differed in its memory clock only (the 20261125 release). a7a-extlinux keeps a later kernel on the same kind.
+step "boot menu: the $VARIANT image's device trees"
+if [ "$VARIANT" = standard ]; then
+  $PRIV chroot-run mroot 'c=/boot/extlinux/extlinux.conf; awk '"'"'$1 == "fdtdir" && $2 ~ /^\/usr\/lib\/linux-image-[^\/]+\/$/ && $2 !~ /-standard\/$/ {sub(/\/$/, "-standard/", $2); print "\tfdtdir " $2; next} {print}'"'"' "$c" > "$c.new" && mv -f "$c.new" "$c"' \
+    || { echo "the boot menu could not be pointed at the standard device trees"; exit 1; }
+fi
+want=; [ "$VARIANT" = standard ] && want=-standard
+while read -r k dir; do
+  case "$dir" in /usr/lib/linux-image-*"$want"/) ;; *) echo "boot entry $k: fdtdir $dir is not the $VARIANT image's kind of tree"; exit 1 ;; esac
+  [ "$VARIANT" = standard ] || case "$dir" in *-standard/) echo "boot entry $k: fdtdir $dir is a standard tree in the oc image"; exit 1 ;; esac
+  [ -s "$ROOT$dir/allwinner/sun60i-a733-cubie-a7a.dtb" ] || { echo "boot entry $k: $dir has no device tree for the Cubie A7A (a kernel package from before 2026-12-01 ships no standard tree)"; exit 1; }
+done < <(awk '$1 == "label" {l = $2} $1 == "fdtdir" {print l, $2}' "$ROOT/boot/extlinux/extlinux.conf")
+DEF_DTB=$ROOT$(awk -v l="fedora-$REL_DEF" '$1 == "label" {cur = $2} cur == l && $1 == "fdtdir" {sub(/\/$/, "", $2); print $2; exit}' "$ROOT/boot/extlinux/extlinux.conf")/allwinner/sun60i-a733-cubie-a7a.dtb
+# what the default entry's tree runs: each CPU table's top, as the PLL makes it (26 MHz steps, rounded down), and the
+# GPU's boot clock; the oc tree must raise the A76 PLL limit to its table's top (or the A76 runs 2236), the standard
+# one must not raise it at all
+top_mhz() { fdtget -l "$DEF_DTB" "/$1" | sed -n 's/^opp@\([0-9]*\)$/\1/p' | sort -n | tail -1 | awk '{print int($1 / 26000000) * 26}'; }
+A76=$(top_mhz cluster1-opp-table); A55=$(top_mhz cluster0-opp-table)
+GPU_MHZ=$(( $(fdtget -t u "$DEF_DTB" /soc@3000000/gpu@1800000 clk_rate) / 1000000 ))
+PLL_B=$(fdtget -t u "$DEF_DTB" /soc@3000000/cpupll_ccu@8870000 a7a,cpu-b-max-mhz 2>/dev/null || true)
+[ -n "$A76" ] && [ -n "$A55" ] && [ "$GPU_MHZ" -gt 0 ] || { echo "$DEF_DTB: no CPU tables or GPU clock to read"; exit 1; }
+case "$VARIANT:$PLL_B" in
+  oc:"$A76") ;;
+  standard:) ;;
+  *) echo "$DEF_DTB: A76 PLL limit '${PLL_B:-none}' with an A76 table to $A76 MHz is not the $VARIANT image's tree"; exit 1 ;;
+esac
+CPU="A76 $A76 MHz, A55 $A55 MHz"
+echo "default entry's tree: $CPU, GPU $GPU_MHZ MHz (${DEF_DTB#$ROOT})"
 
 step "a new user's desktop: no on-screen keyboard at login"
 # Fedora's default (kde-settings) makes KWin start plasma-keyboard as the input method of every session. It cannot get
@@ -371,7 +479,7 @@ $PRIV chroot-run mroot "rm -rf /home/radxa/ai-sdk/.git; cp -an /etc/skel/. /home
   || { echo "the home directory could not be made"; exit 1; }
 
 step "which image this is: /etc/a7a-image-variant (the clock panel takes its memory target from it)"
-printf 'variant=%s\ncpu=A76 3000 MHz, A55 2800 MHz\nram=%s MHz\ngpu=1008 MHz\nethernet=RGMII tx-delay 9\n' "$VARIANT" "$RAM" | $PRIV write-file mroot etc/a7a-image-variant
+printf 'variant=%s\ncpu=%s\nram=%s MHz\ngpu=%s MHz\nethernet=RGMII tx-delay 9\n' "$VARIANT" "$CPU" "$RAM" "$GPU_MHZ" | $PRIV write-file mroot etc/a7a-image-variant
 
 step "first boot: grow the root filesystem to the card, the image's unit presets, no first-run wizard"
 # (the marker of the wizard is written anew: the card's holds the time of the owner's first setup. Fedora's user timer
@@ -513,8 +621,11 @@ step "search the whole image file for the owner's strings"
 # (pristine-files.txt, written by the audit). The build machine's user and host name are shown where they are and do
 # not fail the build: compiled into the kernels and their modules, recorded in the package database
 # (docs/RADXA-SYNC-2026-11-15.md 15)
+# With A7A_KERNEL_RPMS the kernels are builds without either: the user's home directory and the build stamp count then,
+# wherever they are (also in free space, where the card's kernels were before they were taken out)
+STRICT=(); [ ${#KSWAP_NEW[@]} = 0 ] || STRICT=(--also "/home/$(id -un)/" --also "$(id -un)@a7a-fedora")
 CAN=0; python3 "$P/tools/master-canary.py" "$B" --canaries "$WORK/canaries.txt" --fs-offset "$FSOFF" --pristine "$WORK/pristine-files.txt" \
-  --report "$WORK/canary-report.txt" --note "/home/$(id -un)" --note "$(id -un)@" --note "$(uname -n)" || CAN=$?
+  --report "$WORK/canary-report.txt" --note "/home/$(id -un)" --note "$(id -un)@" --note "$(uname -n)" "${STRICT[@]}" || CAN=$?
 [ "$AUDIT" = 0 ] || echo "FAILED: paths in the image that nothing accounts for (the audit above)"
 [ "$CAN" = 0 ] || echo "FAILED: strings of the owner's are in the image ($WORK/canary-report.txt says where; exit $CAN)"
 [ "$AUDIT" = 0 ] && [ "$CAN" = 0 ] || reject "the checks named above"

@@ -34,21 +34,55 @@ const UA: &str = "Mozilla/5.0 (X11; Linux aarch64) a7a-panel";
 /// What the model is told first, before the tools it has and the owner's instructions are added (system_prompt).
 pub const SYSTEM_PROMPT: &str = "Local assistant on a Radxa Cubie A7A (Allwinner A733, Fedora 44).";
 
-/// The whole system prompt of a question: who it is, the tools it is offered (call one before answering anything about
-/// this machine's state or any specific product, spec or current fact), and the owner's instructions from the
-/// Assistant's settings.
+/// The whole system prompt of a question: who it is, today's date (today_line), the tools it is offered
+/// (call one before answering anything about this machine's state or any specific product, spec or current fact), and
+/// the owner's instructions from the Assistant's settings.
 pub fn system_prompt(tools: &Tools) -> String {
     let names: Vec<String> = schemas(&tools.settings, &tools.mcp_tools).iter()
         .filter_map(|t| t["function"]["name"].as_str().map(str::to_string)).collect();
-    let mut p = format!("{SYSTEM_PROMPT} You have tools: {}. Call one before answering anything about this machine's state \
+    let today = today_line(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0));
+    let today = if today.is_empty() { String::new() } else { format!(" Today is {today}.") };
+    let mut p = format!("{SYSTEM_PROMPT}{today} You have tools: {}. Call one before answering anything about this machine's state \
 or any specific product, spec or current fact. The board's own tools (system_info, list_dir, read_file, search_files) \
 only read: they cannot write, delete or run anything.", names.join(", "));
+    // spelled out: "When do the Ottawa Senators play next? One sentence." got "I don't have real-time sports scheduling
+    // data" with web_search offered (2026-12-07)
+    if names.iter().any(|n| n == "web_search") {
+        p.push_str(" For news, events, schedules, sports, prices or anything else that changes over time, call web_search \
+before answering; never say you lack current or real-time information without searching first.");
+    }
     let own = tools.settings.instructions.trim();
     if !own.is_empty() {
         p.push_str("\n\nThe owner's instructions:\n");
         p.push_str(own);
     }
     p
+}
+
+extern "C" {
+    /// glibc's: the time zone read again (System Settings changes /etc/localtime while the panel runs)
+    fn tzset();
+}
+
+/// The day of `t` (seconds since 1970) as the model is told it, in the board's time zone: "Monday 7 December 2026
+/// (time zone EST, UTC-0500)". The day, not the time: the system prompt starts the conversation the model server keeps
+/// worked out between questions, and a prompt that changed every minute would have it read the whole chat again at
+/// every question (half a minute or more on the board); a day's prompt stays the same all day. The board starts on
+/// UTC until its owner sets a time zone (System Settings, Date & Time); "" should the C library not convert it.
+pub fn today_line(t: i64) -> String {
+    let t = t as libc::time_t;
+    // SAFETY: tzset only reads the TZ variable and /etc/localtime; localtime_r and strftime write only into the
+    // zeroed tm and the buffer handed to them, whose length strftime is told
+    unsafe {
+        tzset();
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return String::new();
+        }
+        let mut buf = [0u8; 128];
+        let n = libc::strftime(buf.as_mut_ptr().cast(), buf.len(), c"%A %-d %B %Y (time zone %Z, UTC%z)".as_ptr(), &tm);
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    }
 }
 
 pub const LOCAL_TOOLS: [&str; 4] = ["system_info", "list_dir", "read_file", "search_files"];
@@ -88,18 +122,21 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { temperature: 0.3, max_tokens: 512, tools: true, web: true, searxng: "http://127.0.0.1:8888".into(), search: true,
+        Settings { temperature: 0.3, max_tokens: 512, tools: true, web: true, searxng: crate::search::BOARD_URL.into(), search: true,
                    instructions: String::new(), folders: Vec::new(), folders_error: String::new(), use_search: true, use_fetch: true, use_weather: true,
                    context: 8192, mcp: Vec::new() }
     }
 }
 
 impl Settings {
-    /// The owner's settings, with the tab's web switch as it is now.
+    /// The owner's settings, with the tab's web switch as it is now. Web search asks the SearXNG the settings name, or
+    /// this board's own (a7a-search) when they name none.
     pub fn from_prefs(p: &prefs::Prefs, web: bool) -> Settings {
+        let d = Settings::default();
         Settings { max_tokens: p.answer_length, web, instructions: p.instructions.clone(), folders: p.folders.clone(), folders_error: p.folders_error.clone(),
+                   searxng: if p.searxng.is_empty() { d.searxng.clone() } else { p.searxng.clone() },
                    use_search: p.web_search, use_fetch: p.fetch_url, use_weather: p.weather, context: p.context,
-                   mcp: p.mcp.iter().filter(|s| s.on).cloned().collect(), ..Default::default() }
+                   mcp: p.mcp.iter().filter(|s| s.on).cloned().collect(), ..d }
     }
 }
 
@@ -135,7 +172,8 @@ fn schemas(s: &Settings, mcp_tools: &[McpTool]) -> Vec<Value> {
           json!({"type": "object", "properties": {"topic": {"type": "string", "enum": ["cpu", "mem", "disk", "temp", "procs", "net", "os"]}}, "required": ["topic"]})),
         f("list_dir", "List a directory.", one("path")),
         f("read_file", "Read a text file.", one("path")),
-        f("search_files", "Grep file contents under a directory.",
+        // "this board's own files": with no web search, "concerts in Ottawa" went to a grep of the whole disk (2026-12-07)
+        f("search_files", "Grep the text of this board's own files under a directory (its documents, logs, settings). Not a web search.",
           json!({"type": "object", "properties": {"pattern": {"type": "string"}, "path": {"type": "string"}}, "required": ["pattern", "path"]})),
     ];
     if s.web {
@@ -495,15 +533,16 @@ pub fn temperatures() -> String {
         let kind = std::fs::read_to_string(z.join("type")).unwrap_or_default().trim().to_string();
         let Some(t) = std::fs::read_to_string(z.join("temp")).ok().and_then(|t| t.trim().parse::<i64>().ok()) else { continue };
         let name = match kind.as_str() {
-            "cpub_thermal_zone" => "big CPU cores (2x Cortex-A76)".to_string(),
-            "cpul_thermal_zone" => "little CPU cores (6x Cortex-A55)".to_string(),
+            // the vendor kernel's names, then Linux 7.x's
+            "cpub_thermal_zone" | "cpub-thermal" => "big CPU cores (2x Cortex-A76)".to_string(),
+            "cpul_thermal_zone" | "cpul-thermal" => "little CPU cores (6x Cortex-A55)".to_string(),
             "cpub_idle_zone" => "big CPU cores, idle-injection sensor".to_string(),
             "cpul_idle_zone" => "little CPU cores, idle-injection sensor".to_string(),
-            "gpu_thermal_zone" => "GPU".to_string(),
-            "ddr_thermal_zone" => "memory (LPDDR5)".to_string(),
-            "npu_thermal_zone" => "NPU".to_string(),
+            "gpu_thermal_zone" | "gpu-thermal" => "GPU".to_string(),
+            "ddr_thermal_zone" | "ddr-thermal" => "memory (LPDDR5)".to_string(),
+            "npu_thermal_zone" | "npu-thermal" => "NPU".to_string(),
             "skin_zone" => "board surface (skin)".to_string(),
-            k => k.trim_end_matches("_thermal_zone").replace('_', " "),
+            k => k.trim_end_matches("_thermal_zone").trim_end_matches("-thermal").replace('_', " "),
         };
         // the lowest "passive" trip: where the kernel starts to slow the part down
         let slow = (0..8)
@@ -785,8 +824,11 @@ fn stream(messages: &[Value], settings: &Settings, tools: &[Value], stop: &Atomi
 }
 
 /// Does the board's SearXNG answer? (asked once per question: without it web_search is not offered at all)
+/// SearXNG answers: its health page (a few milliseconds on the board), else its front page (an older SearXNG).
 fn searxng_up(url: &str) -> bool {
-    ureq::get(url).timeout(Duration::from_millis(700)).call().is_ok()
+    let base = url.trim_end_matches('/');
+    ureq::get(&format!("{base}/healthz")).timeout(Duration::from_millis(1500)).call().is_ok()
+        || ureq::get(base).timeout(Duration::from_millis(1500)).call().is_ok()
 }
 
 /// Past `budget` characters, the oldest tool results of this question are cut short: the newest ones matter most, and
@@ -1273,14 +1315,36 @@ mod tests {
     }
 
     #[test]
+    fn today_in_words() {
+        // 2026-12-07 13:30 UTC: the board's zone decides the day; the line names it, and never the time of day
+        let line = today_line(1_796_650_200);
+        assert!(line.contains("December 2026 (time zone "), "{line}");
+        assert!(["Sunday 6 ", "Monday 7 ", "Tuesday 8 "].iter().any(|d| line.starts_with(d)), "{line}");
+        assert!(!line.contains(':'), "{line}");
+        assert_eq!(today_line(1_796_650_200), line); // the same all day: the prompt the server keeps stays valid
+    }
+
+    #[test]
+    fn web_search_asks_the_searxng_of_the_settings() {
+        let mut p = prefs::Prefs::default();
+        assert_eq!(Settings::from_prefs(&p, true).searxng, "http://127.0.0.1:8888");
+        p.searxng = "http://192.0.2.10:8888".into();
+        assert_eq!(Settings::from_prefs(&p, true).searxng, "http://192.0.2.10:8888");
+    }
+
+    #[test]
     fn the_owners_instructions_and_the_tools_are_in_the_prompt() {
         let mut t = tools();
         t.settings.instructions = "  Answer in two sentences.\n".into();
         t.settings.use_weather = false;
         let p = system_prompt(&t);
         assert!(p.starts_with(SYSTEM_PROMPT));
+        assert!(p.contains(" Today is ") && p.contains("(time zone "), "{p}");
         assert!(p.contains("system_info, list_dir, read_file, search_files, web_search, fetch_url."), "{p}");
         assert!(p.ends_with("The owner's instructions:\nAnswer in two sentences."), "{p}");
+        assert!(p.contains("call web_search before answering"), "{p}"); // offered: the model is told when to search
+        t.settings.search = false;
+        assert!(!system_prompt(&t).contains("call web_search"));         // not offered: not named
         t.settings.instructions.clear();
         assert!(!system_prompt(&t).contains("instructions"));
     }

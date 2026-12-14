@@ -24,7 +24,7 @@ set -euo pipefail
 [ $# -ge 1 ] || { echo "usage: $0 <kernel release> ...   (the releases an image keeps: its .kernel sidecar, and the other flavour)"; exit 2; }
 P=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 W=$P/work; OUT=$P/output; K=$W/kernel-6.6; T=$W/kmod-tree
-export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- KBUILD_BUILD_USER="${A7A_KBUILD_USER:-$(id -un)}" KBUILD_BUILD_HOST=a7a-fedora
+export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- KBUILD_BUILD_USER="${A7A_KBUILD_USER:-builder}" KBUILD_BUILD_HOST=a7a-fedora
 export CCACHE_DIR=$P/work/ccache
 # the make arguments of tools/build-kernel.sh: the BSP's Kconfig files are found through BSP_TOP, and the compiler
 # is named the way the kernel's own build named it

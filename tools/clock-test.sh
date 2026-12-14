@@ -89,6 +89,15 @@ ext_restore() {  # the menu byte for byte as ext_save found it; the test's devic
   sudo rm -f "$STATE" "$BAK"; GPU_PENDING=0
 }
 
+# Linux 7.x has other controls (no memory or NPU devfreq; the GPU and NPU clocks are module parameters read at the
+# next start, not boot entries): this script tests the 6.6 kernel's. Nothing is changed there, not even a menu left
+# waiting by a 6.6 run: that one is finished from 6.6.
+case "$(uname -r)" in [7-9].*|[1-9][0-9].*)
+  echo "this is Linux $(uname -r): clock-test.sh tests the 6.6 kernel's controls. On 7.x run 'a7a-clock check'. Nothing was changed."
+  [ ! -f "$STATE" ] || echo "an unfinished GPU entry test is on this board ($STATE): start the 6.6 kernel and run 'clock-test.sh gpu-verify' there"
+  exit 2 ;;
+esac
+
 case "${1:-}" in
 gpu-set)
   echo "== GPU boot entry at another clock"
@@ -227,7 +236,9 @@ for pr in balanced oc dynoc; do
   if OUT=$(a7a-clock profile $pr 2>&1); then
     sleep 1
     case $pr in oc) wm=dsu_oc ;; *) wm=dsu_dyn ;; esac
-    same "$pr: CPU caps (MHz), memory (MHz), DSU module" "$(( $(cat $POL0/scaling_max_freq)/1000 )) $(( $(cat $POL6/scaling_max_freq)/1000 )) $(mhz $DMC/cur_freq) $(dsu_mod)" "$TOP0 $TOP6 $TOPR $wm"
+    # balanced leaves the top steps out (a7a-clock BAL_L/BAL_B, 2026-12-01): the table's points at or under 2080/2392
+    case $pr in balanced) want="$(( $(opp_under $POL0 2080000) / 1000 )) $(( $(opp_under $POL6 2392000) / 1000 ))" ;; *) want="$TOP0 $TOP6" ;; esac
+    same "$pr: CPU caps (MHz), memory (MHz), DSU module" "$(( $(cat $POL0/scaling_max_freq)/1000 )) $(( $(cat $POL6/scaling_max_freq)/1000 )) $(mhz $DMC/cur_freq) $(dsu_mod)" "$want $TOPR $wm"
     [ $pr != oc ] || same "oc: DSU clock (MHz)" "$(dsu_mhz)" 1352
   else bad "a7a-clock profile $pr: $(echo "$OUT" | tail -1)"; fi
 done

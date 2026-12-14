@@ -2,11 +2,11 @@
 # Package the board scripts of this repo as four noarch RPMs (spec files in tools/rpm/):
 #   a7a-extlinux-<YYYYMMDD>-<build>.noarch.rpm    tools/a7a-extlinux -> /usr/local/bin/a7a-extlinux
 #   a7a-board-tools-<YYYYMMDD>-<build>.noarch.rpm tools/board/{pvr-desktop,pvr-run,a7a-clock,npu-run},
-#                                                 tools/board/llm/a7a-llm, a7a-gpu-stat, a7a-voice -> /usr/local/bin;
+#                                                 tools/board/llm/a7a-llm, a7a-gpu-stat, a7a-voice, a7a-search -> /usr/local/bin;
 #                                                 sudoers/a7a-gpu-stat
 #                                                 -> /etc/sudoers.d; tmpfiles.d/a7a-x11.conf -> /usr/lib/tmpfiles.d;
 #                                                 wireplumber/51-a7a-ac101.conf -> /usr/share/wireplumber/wireplumber.conf.d;
-#                                                 systemd/a7a-voice.service -> /usr/lib/systemd/user
+#                                                 systemd/a7a-voice.service, a7a-search.service -> /usr/lib/systemd/user
 #   a7a-gpu-tools-<YYYYMMDD>-<build>.noarch.rpm   tools/board/{prepare616,backtoddk,pvrwatch,fwtrace-tail,clockcheck616}.sh,
 #                                                 a7a-gpu-check, a7a-gpu-session -> /usr/local/bin; tools/board/systemd/
 #                                                 {a7a-gpu-session.service,a7a-kwin-nocap.path,a7a-kwin-nocap.service}
@@ -22,7 +22,7 @@ P=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd); OUT=${A7A_OUTPUT:-$P/outpu
 . "$P/tools/rpm/lib.sh"
 step() { echo "== [$(date +%H:%M:%S)] $*"; }
 BUILD=${A7A_RPM_BUILD:-$(date +%Y%m%d%H%M)}
-BOARD_SRC=(pvr-desktop pvr-run a7a-clock npu-run llm/a7a-llm a7a-gpu-stat sudoers/a7a-gpu-stat tuned/script.sh tuned/a7a-powersave/tuned.conf tuned/a7a-balanced/tuned.conf tuned/a7a-performance/tuned.conf a7a-ac101-dtb systemd/a7a-codec.service tmpfiles.d/a7a-x11.conf wireplumber/51-a7a-ac101.conf a7a-voice systemd/a7a-voice.service udev/70-a7a-voice-uinput.rules npu/npunet.py npu/npu_kws.py a7a-clock-keep systemd/a7a-clock-keep.service systemd/a7a-clock-keep-tick.service systemd/a7a-clock-keep.timer)
+BOARD_SRC=(pvr-desktop pvr-run a7a-clock npu-run llm/a7a-llm a7a-gpu-stat sudoers/a7a-gpu-stat tuned/script.sh tuned/a7a-powersave/tuned.conf tuned/a7a-balanced/tuned.conf tuned/a7a-performance/tuned.conf a7a-ac101-dtb systemd/a7a-codec.service systemd/a7a-fan.service systemd/a7a-nsi.service tmpfiles.d/a7a-x11.conf wireplumber/51-a7a-ac101.conf a7a-voice systemd/a7a-voice.service a7a-search systemd/a7a-search.service udev/70-a7a-voice-uinput.rules npu/npunet.py npu/npu_kws.py a7a-clock-keep a7a-nsi-stock systemd/a7a-clock-keep.service systemd/a7a-clock-keep-tick.service systemd/a7a-clock-keep.timer)
 GPU_SRC=(prepare616.sh backtoddk.sh pvrwatch.sh fwtrace-tail.sh clockcheck616.sh a7a-gpu-check a7a-gpu-session Xwayland
          plasma-keyboard a7a-gpu-gap a7a-gpu-gap-mesa-26.1.8-gates.json
          modprobe.d/powervr-trace.conf systemd/a7a-gpu-session.service systemd/a7a-kwin-nocap.path
@@ -31,7 +31,7 @@ GPU_SRC=(prepare616.sh backtoddk.sh pvrwatch.sh fwtrace-tail.sh clockcheck616.sh
 for f in a7a-extlinux "${BOARD_SRC[@]/#/board/}" "${GPU_SRC[@]/#/board/}"; do
   [ -f "$P/tools/$f" ] || { echo "missing source tools/$f"; exit 1; }
 done
-python3 -m py_compile "$P/tools/a7a-extlinux" "$P/tools/board/a7a-gpu-gap" "$P/tools/board/a7a-ac101-dtb" "$P/tools/board/a7a-voice" 2>/dev/null || { echo "tools/a7a-extlinux, tools/board/a7a-gpu-gap, a7a-ac101-dtb or a7a-voice does not compile"; exit 1; }
+python3 -m py_compile "$P/tools/a7a-extlinux" "$P/tools/board/a7a-gpu-gap" "$P/tools/board/a7a-ac101-dtb" "$P/tools/board/a7a-voice" "$P/tools/board/a7a-search" "$P/tools/board/a7a-nsi-stock" 2>/dev/null || { echo "tools/a7a-extlinux, tools/board/a7a-gpu-gap, a7a-ac101-dtb, a7a-voice, a7a-search or a7a-nsi-stock does not compile"; exit 1; }
 python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$P/tools/board/a7a-gpu-gap-mesa-26.1.8-gates.json" || { echo "the a7a-gpu-gap gates file is not valid JSON"; exit 1; }
 bash -n "$P"/tools/board/{prepare616,backtoddk,pvrwatch,fwtrace-tail,clockcheck616}.sh "$P"/tools/board/{a7a-gpu-check,a7a-gpu-session,pvr-desktop,pvr-run,a7a-clock,npu-run,llm/a7a-llm,a7a-gpu-stat,a7a-clock-keep,Xwayland,plasma-keyboard}
 # a sudoers drop-in with a syntax error would lock sudo for everyone on the board

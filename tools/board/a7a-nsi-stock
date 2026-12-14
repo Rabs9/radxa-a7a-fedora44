@@ -1,0 +1,39 @@
+#!/usr/bin/python3 -I
+# a7a-nsi-stock: put the chip's main interconnect (NSI, CCU 0x02002580) and the memory bus (MBUS, 0x02002588) back on
+# the vendor's 600 MHz tap. Installed in /usr/lib/systemd/system-shutdown/, which systemd-shutdown runs last, after every
+# file system is unmounted or read-only and right before the restart or power-off: a warm restart with NSI at 800
+# hung before the boot firmware printed a line (2026-12-05). The kernel sets NSI again from the device tree at the next
+# start (a7a-clock nsi boot 800); a switch by hand (a7a-clock nsi / mbus, the panel's buttons) ends here. Same steps as
+# a7a-clock's switch (a slow divider first, never above the target); leaves any state it does not know alone.
+#   a7a-nsi-stock [<memory file>]   (the file for the tests; /dev/mem otherwise). Never fails: nothing must stop a restart.
+import mmap, os, struct, sys, time
+
+# per register: the bits every state keeps (as the vendor's boot leaves them), the stock source (the 600 MHz tap,
+# divider 1), and the (source, divider) states it moves back from: a7a-clock's settings and the /4 of a switch cut short
+BUSES = ((0x580, 0xC0000000, 3, {(2, 0), (1, 1), (2, 3), (1, 3), (3, 3)}),                          # NSI 800, 1068
+         (0x588, 0x80000000, 1, {(4, 0), (3, 0), (2, 2), (2, 1), (4, 3), (3, 3), (2, 3), (1, 3)}))  # MBUS 400, 480, 712, 1068
+try:
+    m = mmap.mmap(os.open(sys.argv[1] if len(sys.argv) > 1 and sys.argv[1].startswith("/") else "/dev/mem",
+                          os.O_RDWR | os.O_SYNC), 4096, offset=0x02002000)
+    PERI0 = 0x0A0
+    rd = lambda o: struct.unpack_from("<I", m, o)[0]
+    p = rd(PERI0)
+    vco = 24 * (((p >> 8) & 0xFF) + 1)
+    if vco // (((p >> 16) & 7) + 1) == 800 and vco // (((p >> 20) & 7) + 1) // 2 == 600:
+        def put(off, src, div):
+            v = rd(off)
+            struct.pack_into("<I", m, off, (v & ~(7 << 24) & ~31) | (src << 24) | div | 0x08000000)
+            time.sleep(0.01)
+        for off, keep, stock, known in BUSES:
+            v = rd(off) & ~0x08000000
+            sd = ((v >> 24) & 7, v & 31)
+            if v & ~(7 << 24) & ~31 != keep or sd not in known:
+                continue
+            if sd[0] != stock:
+                put(off, sd[0], 3)
+                put(off, stock, 3)
+            put(off, stock, 0)
+    os._exit(0)                  # done: no teardown that could touch anything else on the way down
+except Exception as e:
+    print("a7a-nsi-stock: NSI and MBUS left as they were: %s" % e, file=sys.stderr)
+sys.exit(0)

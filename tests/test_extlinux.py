@@ -204,6 +204,66 @@ class TestExtlinux(unittest.TestCase):
         rc, out = ext.main(["--conf", str(self.conf), "--check-files", "--root", str(root), "add", "6.6.99+", "--default"])
         self.assertEqual(rc, 0, out)
 
+    def test_the_first_standard_image_gets_the_standard_tree_with_its_next_kernel(self):
+        # the 20261125 standard image: its marker says standard, its entries boot the package's overclocked trees (no
+        # package had standard ones yet). A kernel update there must not carry the overclocked tree over (2026-12-02)
+        root = Path(self.tmp.name) / "root"
+        for d in ("boot", "etc", "usr/lib/linux-image-6.6.98+", "usr/lib/linux-image-6.6.99+"):
+            (root / d).mkdir(parents=True)
+        (root / "boot/vmlinuz-6.6.99+").write_text("k")
+        marker = root / "etc/a7a-image-variant"
+        marker.write_text("variant=standard\ncpu=A76 3000 MHz, A55 2800 MHz\nram=2040 MHz\ngpu=1008 MHz\n")   # as on that image
+        before = self.conf.read_text()
+        add = ["--conf", str(self.conf), "--check-files", "--root", str(root), "add", "6.6.99+", "--default"]
+        rc, out = ext.main(add)
+        self.assertEqual(rc, 1, out)                           # a kernel without its standard tree is refused
+        self.assertIn("linux-image-6.6.99+-standard", out)
+        self.assertEqual(self.conf.read_text(), before)
+        (root / "usr/lib/linux-image-6.6.99+-standard").mkdir()
+        rc, out = ext.main(add)
+        self.assertEqual(rc, 0, out)
+        c = ext.parse(self.conf.read_text())
+        self.assertEqual(c.default, "fedora-6.6.99+")
+        self.assertEqual(c.entry("fedora-6.6.99+").fields["fdtdir"], "/usr/lib/linux-image-6.6.99+-standard/")
+        self.assertEqual(c.entry("fedora-recovery").fields["fdtdir"], "/usr/lib/linux-image-6.6.99+-standard/")
+        self.assertEqual(c.entry("fedora").fields["fdtdir"], "/usr/lib/linux-image-6.6.98+/")   # the fallback as it was
+        # a test entry on such a system boots the standard tree too
+        rc, out = ext.main(["--conf", str(self.conf), "--root", str(root), "add-test", "usb", "6.6.99+", "/dev/sda3"])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(ext.parse(self.conf.read_text()).entry("test-usb").fields["fdtdir"], "/usr/lib/linux-image-6.6.99+-standard/")
+
+    def test_on_the_standard_image_a_missing_standard_tree_is_refused_without_check_files_too(self):
+        # add-test is documented without --check-files, and the 20261125 standard image's September kernels have no
+        # standard tree: the entry would point U-Boot at nothing (reviewer, 2026-12-02)
+        root = Path(self.tmp.name) / "root"
+        for d in ("etc", "usr/lib/linux-image-6.6.98+"):
+            (root / d).mkdir(parents=True)
+        (root / "etc/a7a-image-variant").write_text("variant=standard\n")
+        before = self.conf.read_text()
+        for argv in (["add-test", "usb", "6.6.98+", "/dev/sda3"], ["add", "6.6.99+", "--default"], ["add", "6.6.99+"]):
+            rc, out = ext.main(["--conf", str(self.conf), "--root", str(root)] + argv)
+            self.assertEqual(rc, 1, argv)
+            self.assertIn("-standard/, which does not exist", out)
+            self.assertEqual(self.conf.read_text(), before)
+        (root / "usr/lib/linux-image-6.6.98+-standard").mkdir()
+        rc, out = ext.main(["--conf", str(self.conf), "--root", str(root), "add-test", "usb", "6.6.98+", "/dev/sda3"])
+        self.assertEqual(rc, 0, out)
+
+    def test_only_the_standard_marker_makes_an_entry_standard(self):
+        root = Path(self.tmp.name) / "root"
+        (root / "etc").mkdir(parents=True)
+        self.assertFalse(ext.is_standard_image(root))           # no marker: the developer's card, older images
+        for text, standard in (("variant=oc\nram=2136 MHz\n", False), ("variant=standard\n", True),
+                               ("ram=2040 MHz\nvariant=standard", True), ("variant=standard-ish\n", False),
+                               ("# variant=standard\n", False), (b"\xff\xfe", False)):
+            p = root / "etc/a7a-image-variant"
+            p.write_bytes(text) if isinstance(text, bytes) else p.write_text(text)
+            self.assertEqual(ext.is_standard_image(root), standard, text)
+        (root / "etc/a7a-image-variant").write_text("variant=oc\n")
+        rc, out = ext.main(["--conf", str(self.conf), "--root", str(root), "add", "6.6.99+"])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(ext.parse(self.conf.read_text()).entry("fedora-6.6.99+").fields["fdtdir"], "/usr/lib/linux-image-6.6.99+/")
+
     def test_nothing_that_is_typed_can_start_another_line_of_the_boot_menu(self):
         # the values go into extlinux.conf as they are: "$" in a pattern lets a trailing newline through, and the release
         # was not looked at at all (reviewer pass 3, 2026-11-16)

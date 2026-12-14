@@ -130,6 +130,23 @@ d:/usr/share/locale/es_EU
 d:/usr/share/locale/es_EU/LC_MESSAGES
 d:/usr/share/selinux/devel/include/contrib
 d:/var/cache/man/*
+# the directory of formatted pages man-db makes per language and section when a page is read (2026-12-10: ar/cat1)
+d:/var/cache/man/*/cat*
+# -- empty directories left on the owner's card by the Linux 7.x trials' builds and by package updates (the shim of
+#    16.1-5 after the update to 16.1-7), 2026-12-10: let in as directories only, so a file that turns up in one still
+#    stops the build, and a package that ships files there one day loses none of them (tools/master-filter.rules
+#    leaves out the link that was in aic8800_fw)
+d:/usr/share/cmake/SPIRV-Headers
+d:/usr/lib64/udev
+d:/usr/lib64/udev/rules.d
+d:/usr/lib64/qt6/plugins/plasma/kcminit
+d:/usr/lib/systemd/user/timers.target.wants
+d:/usr/lib/efi/shim/16.1-5
+d:/usr/lib/efi/shim/16.1-5/EFI
+d:/usr/lib/efi/shim/16.1-5/EFI/BOOT
+d:/usr/lib/efi/shim/16.1-5/EFI/fedora
+d:/usr/lib/firmware/aic8800_fw
+d:/usr/lib/firmware/aic8800_fw/USB
 d:/var/cache/man/ca@valencia
 d:/var/cache/man/sr@latin
 d:/var/cache/swcatalog/cache
@@ -317,6 +334,8 @@ d:/var/lib/flatpak/repo/tmp/**
 /etc/tuned/ppd_base_profile
 /etc/tuned/profile_mode
 /etc/modprobe.d/tuned.conf
+# TuneD writes it at every profile switch (an empty [Manager] section on 2026-12-10); tuned owns it
+/etc/systemd/system.conf.d/00-tuned.conf
 
 [changed]
 # Fedora's own kernels are kept out of dnf's way on this board (excludepkgs)

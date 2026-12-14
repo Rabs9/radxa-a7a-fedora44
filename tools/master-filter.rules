@@ -83,7 +83,47 @@
 
 # -- left from bringing the board up: configuration that was switched off and kept, a backup of a firmware file
 - /etc/a7a/disabled
+
+# -- choices made for the owner's board, not for every board the image goes on: the 3.5 mm jack's codec (a7a-clock
+#    codec: AC101 or AC101B, and the trees it kept to put back), the fan's wiring (a7a-clock fan: a 5 V fan on the
+#    fan plug or a 4-pin 12 V fan), the interconnect from every start (a7a-clock nsi boot 800, and --7x for the
+#    Linux 7.x trees) and the GPU's and NPU's clocks for the next 7.x start (a7a-clock gpu/npu on 7.x), with the links
+#    that start their services. The image boots the packages' trees at their own clocks.
+#    A 12v choice in the image would also make the board-tools package's file trigger rewrite the image's trees at
+#    the build's dnf install (review 2026-12-01)
+- /etc/a7a/codec
+- /etc/a7a/fan
+- /etc/a7a/nsi-boot
+- /etc/a7a/nsi-boot-7x
+- /etc/modprobe.d/a7a-gpu.conf
+- /etc/modprobe.d/a7a-npu.conf
+- /var/lib/a7a/codec
+- /etc/systemd/system/multi-user.target.wants/a7a-codec.service
+- /etc/systemd/system/multi-user.target.wants/a7a-fan.service
+- /etc/systemd/system/multi-user.target.wants/a7a-nsi.service
 - /usr/lib/firmware/powervr/*.ddk-bak
+
+# -- left on the owner's card by the Linux 7.x trials (the a7a-linux-7.3 project: its own Mesa build, the next-start
+#    tool with the link that starts it, its aic8800 driver's firmware link) and by his own setup: the IPv6 prefix guard
+#    of his network with its timer's link, a game's shim, a device tree kept from before a fan curve set by hand, and
+#    /var/lib/a7a whole: what a7a-clock keeps of this card (the copy of its boot area that ram-boot made, the trees the
+#    codec switch replaced) and the grow marker; a7a-clock and a7a-grow-rootfs make the directory when they need it.
+#    The 7.x kernels themselves are appended below by tools/master-image.sh (no package owns them). The empty
+#    directories the trials and package updates left are let in by tools/master-allow.rules (as directories only: a
+#    rule here would also drop what a package ships there one day, and the audit does not see a package file go
+#    missing). Found by the audit of the card of 2026-12-10
+- /opt/mesa-26.3
+- /etc/a7a-next-boot.conf
+- /etc/systemd/system/a7a-next-boot-restore.service
+- /etc/systemd/system/*.wants/a7a-next-boot-restore.service
+- /var/lib/a7a-next-boot
+- /usr/lib/firmware/aic8800_fw/USB/aic8800D80
+- /etc/NetworkManager/dispatcher.d/50-ipv6-prefix-guard
+- /etc/systemd/system/ipv6-prefix-guard.*
+- /etc/systemd/system/*.wants/ipv6-prefix-guard.*
+- /usr/local/lib/revc-es-first-shim.so
+- /var/lib/a7a
+- /usr/lib/linux-image-*/allwinner/*.before-*
 
 # -- logs, caches, spools: the directories stay
 - /var/log/journal/*

@@ -10,7 +10,7 @@
 # .git directory (630 MiB compressed, half of it history) were dealt with.
 
 # -- what the owner installed to bring the board up
-the game and its data|supertuxkart supertuxkart-data
+the games, their data and what was installed for them (the N64 emulator, the unpacker of a game's installer: 2026-12-11)|supertuxkart supertuxkart-data mupen64plus innoextract
 compilers and build tools|llvm-static llvm llvm-devel clang* gcc gcc-c++ cpp cmake compiler-rt gdb strace perf apitrace meson ninja-build libstdc++-devel glibc-devel kernel-headers vulkan-headers
 development files|*-devel *-static
 benchmarks and test tools (glmark2 stays: a7a-clock soak runs it)|sysbench stress-ng fio memtester iperf3 vkmark weston

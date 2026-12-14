@@ -1,0 +1,255 @@
+--- a/drivers/clk/sunxi-ng/ccu_nkmp.h
++++ b/drivers/clk/sunxi-ng/ccu_nkmp.h
+@@ -49,6 +49,11 @@
+ 
+ 	unsigned int		fixed_post_div;
+ 	unsigned int		max_rate;
++	/*
++	 * a7a-fedora: when set, a factor set with P > 1 may use N up to this only, so a divided output never runs
++	 * the VCO above it (ccu-sun60iw2-cpupll.c raises n.max for P = 1 overclock tests). 0 = no extra limit.
++	 */
++	u8			vco_n_max;
+ 
+ 	struct ccu_common	common;
+ };
+--- a/drivers/clk/sunxi-ng/ccu_nkmp.c
++++ b/drivers/clk/sunxi-ng/ccu_nkmp.c
+@@ -19,6 +19,7 @@
+ 	unsigned long	k, min_k, max_k;
+ 	unsigned long	m, min_m, max_m;
+ 	unsigned long	p, min_p, max_p;
++	unsigned long	vco_n_max;	/* a7a-fedora: 0 or the N limit for P > 1 (struct ccu_nkmp) */
+ };
+ 
+ static u64 ccu_nkmp_calc_rate(unsigned long parent,
+@@ -62,6 +63,9 @@
+ 				for (_p = nkmp->min_p; _p <= nkmp->max_p; _p <<= 1) {
+ 					u64 tmp_rate;
+ 
++					if (_p > 1 && nkmp->vco_n_max && _n > nkmp->vco_n_max)
++						continue;
++
+ 					tmp_rate = ccu_nkmp_calc_rate(parent,
+ 								      _n, _k,
+ 								      _m, _p);
+@@ -220,6 +224,7 @@
+ 	_nkmp.max_m = nkmp->m.max ?: 1 << nkmp->m.width;
+ 	_nkmp.min_p = 1;
+ 	_nkmp.max_p = nkmp->p.max ?: 1 << ((1 << nkmp->p.width) - 1);
++	_nkmp.vco_n_max = nkmp->vco_n_max;
+ 
+ 	ccu_nkmp_find_best(&nkmp->common, *parent_rate, rate, &_nkmp);
+ 
+@@ -253,6 +258,7 @@
+ 	_nkmp.max_m = nkmp->m.max ?: 1 << nkmp->m.width;
+ 	_nkmp.min_p = 1;
+ 	_nkmp.max_p = nkmp->p.max ?: 1 << ((1 << nkmp->p.width) - 1);
++	_nkmp.vco_n_max = nkmp->vco_n_max;
+ 
+ 	ccu_nkmp_find_best(&nkmp->common, parent_rate, rate, &_nkmp);
+ 
+--- a/drivers/clk/sunxi-ng/ccu-sun60iw2-cpupll.c
++++ b/drivers/clk/sunxi-ng/ccu-sun60iw2-cpupll.c
+@@ -74,7 +74,8 @@
+ 	.common		= {
+ 		.reg		= 0x1000,
+ 		.clear		= BIT(26),
+-		.features	= CCU_FEATURE_CLEAR_MOD | CCU_FEATURE_CLAC_CACHED | CCU_FEATURE_TYPE_NKMP,
++		/* a7a-fedora: no CCU_FEATURE_CLAC_CACHED: the cache would keep factors found under a raised limit */
++		.features	= CCU_FEATURE_CLEAR_MOD | CCU_FEATURE_TYPE_NKMP,
+ 		.hw.init	= CLK_HW_INIT("pll-cpu-l", "dcxo",
+ 				&ccu_nkmp_ops,
+ 				CLK_GET_RATE_NOCACHE | CLK_IS_CRITICAL \
+@@ -95,7 +96,8 @@
+ 	.common		= {
+ 		.reg		= 0x2000,
+ 		.clear		= BIT(26),
+-		.features	= CCU_FEATURE_CLEAR_MOD | CCU_FEATURE_CLAC_CACHED | CCU_FEATURE_TYPE_NKMP,
++		/* a7a-fedora: no CCU_FEATURE_CLAC_CACHED: the cache would keep factors found under a raised limit */
++		.features	= CCU_FEATURE_CLEAR_MOD | CCU_FEATURE_TYPE_NKMP,
+ 		.hw.init	= CLK_HW_INIT("pll-cpu-b", "dcxo",
+ 				&ccu_nkmp_ops,
+ 				CLK_GET_RATE_NOCACHE | CLK_IS_CRITICAL \
+@@ -216,6 +218,162 @@
+ 	WARN_ON(readl_relaxed_poll_timeout_atomic(addr, reg, !(reg & clear), 100, 10000));
+ }
+ 
++/*
++ * a7a-fedora: a runtime CPU PLL limit, for finding what the overclocked operating points can really reach.
++ *
++ * Allwinner's limits put the top of both CPU PLLs at the VCO's specified 2.26 GHz (with the 26 MHz crystal:
++ * multiplier 84 for the A55 cluster, 86 for the A76 cluster, and max_rate 2256 MHz), whatever the OPP table asks:
++ * a 3000 MHz operating point runs at 2236 MHz while cpufreq reports 3000.
++ *
++ * Writing a rate in MHz to /sys/module/ccu_sun60iw2_cpupll/parameters/cpu_l_max_mhz or cpu_b_max_mhz raises the
++ * limit to the multiplier at or below it. It applies at the next cpufreq change (cpufreq skips a request for the
++ * rate it already has): lower scaling_max_freq and put it back to make one. That change goes through the OPP core,
++ * voltage first, then the clock. Only undivided outputs (P = 1) go above the specified VCO range: vco_n_max keeps
++ * every divided one inside it. Writing 0 puts Allwinner's limits back and sets the PLL under them at once, at the
++ * voltage the higher rate had (the safe direction). A write is not kept: a rate the silicon cannot run is undone by
++ * a power cycle. On the kernel command line the write comes before the PLLs are registered and is refused.
++ *
++ * The device tree can set the limit at boot: a7a,cpu-l-max-mhz and a7a,cpu-b-max-mhz on this clock controller's
++ * node, in MHz, taken before the PLLs are registered, so the first rate cpufreq sets already uses it and the top
++ * operating point of an overclocked tree runs at the rate it names. A tree without them (the vendor's, the
++ * standard image's) boots at Allwinner's limits. The knob reads the device tree's value, and writing 0 still puts
++ * Allwinner's limits back until the next boot.
++ */
++#define A7A_CPUPLL_TEST_MAX_MHZ	3120
++
++struct a7a_cpupll_cap {
++	struct ccu_nkmp *pll;
++	struct clk *clk;		/* sets the PLL back when the limit is lowered */
++	u8 n_max;			/* Allwinner's, after sunxi_vco_range_self_adaption() */
++	unsigned int max_rate;
++	unsigned int mhz;		/* the limit asked for; 0 = Allwinner's */
++};
++
++static unsigned long a7a_dcxo_hz;	/* 0 until probe registered the PLLs: until then writes are refused */
++static struct a7a_cpupll_cap a7a_cap_l = { .pll = &pll_cpu_l_clk };
++static struct a7a_cpupll_cap a7a_cap_b = { .pll = &pll_cpu_b_clk };
++
++/* the multiplier of a limit of mhz above Allwinner's, or 0 when mhz is not one this driver allows */
++static unsigned long a7a_cpupll_cap_n(const struct a7a_cpupll_cap *cap, unsigned int mhz, unsigned long dcxo_hz)
++{
++	unsigned long n;
++
++	if ((u64)mhz * 1000000 <= cap->max_rate || mhz > A7A_CPUPLL_TEST_MAX_MHZ)
++		return 0;
++	n = (unsigned long)mhz * 1000000 / dcxo_hz;
++	if (n <= cap->n_max || n > GENMASK(cap->pll->n.width - 1, 0))
++		return 0;
++	return n;
++}
++
++static int a7a_cpupll_cap_set(const char *val, const struct kernel_param *kp)
++{
++	struct a7a_cpupll_cap *cap = kp->arg;
++	struct ccu_nkmp *pll = cap->pll;
++	const char *name;
++	unsigned long n;
++	unsigned int mhz;
++	int ret;
++
++	ret = kstrtouint(val, 10, &mhz);
++	if (ret)
++		return ret;
++	if (!a7a_dcxo_hz)
++		return -EAGAIN;
++	name = clk_hw_get_name(&pll->common.hw);
++	if (!mhz) {
++		WRITE_ONCE(pll->max_rate, cap->max_rate);
++		smp_wmb();
++		WRITE_ONCE(pll->n.max, cap->n_max);
++		cap->mhz = 0;
++		/* one prepare_lock hold: re-reads the PLL and rounds it under the restored limit, so it can only lower it */
++		ret = clk_set_max_rate(cap->clk, ULONG_MAX);
++		pr_info("a7a cpupll: %s back to Allwinner's limit (%u MHz, multiplier max %u): now %lu MHz%s\n",
++			name, cap->max_rate / 1000000, cap->n_max, clk_get_rate(cap->clk) / 1000000,
++			ret ? " (setting it back FAILED)" : "");
++		return ret;
++	}
++	n = a7a_cpupll_cap_n(cap, mhz, a7a_dcxo_hz);
++	if (!n)
++		return -EINVAL;
++	WRITE_ONCE(pll->n.max, n);
++	smp_wmb();
++	WRITE_ONCE(pll->max_rate, n * a7a_dcxo_hz);
++	cap->mhz = mhz;
++	pr_info("a7a cpupll: %s limit raised to %lu MHz (multiplier max %lu); applies at the next cpufreq change\n",
++		name, n * a7a_dcxo_hz / 1000000, n);
++	return 0;
++}
++
++static int a7a_cpupll_cap_get(char *buf, const struct kernel_param *kp)
++{
++	struct a7a_cpupll_cap *cap = kp->arg;
++
++	return sysfs_emit(buf, "%u\n", cap->mhz);
++}
++
++static const struct kernel_param_ops a7a_cpupll_cap_ops = {
++	.set = a7a_cpupll_cap_set,
++	.get = a7a_cpupll_cap_get,
++};
++module_param_cb(cpu_l_max_mhz, &a7a_cpupll_cap_ops, &a7a_cap_l, 0644);
++MODULE_PARM_DESC(cpu_l_max_mhz, "A55 PLL limit in MHz for overclock tests (0 = Allwinner's 2.26 GHz VCO limit)");
++module_param_cb(cpu_b_max_mhz, &a7a_cpupll_cap_ops, &a7a_cap_b, 0644);
++MODULE_PARM_DESC(cpu_b_max_mhz, "A76 PLL limit in MHz for overclock tests (0 = Allwinner's 2.26 GHz VCO limit)");
++
++/*
++ * before sunxi_ccu_probe(), after sunxi_vco_range_self_adaption(): save Allwinner's limits, keep divided outputs in
++ * the VCO range, and take the limits the device tree sets, so the PLLs are registered with them
++ */
++static void a7a_cpupll_cap_prepare(struct device_node *np, unsigned long dcxo_hz)
++{
++	static const char * const props[] = { "a7a,cpu-l-max-mhz", "a7a,cpu-b-max-mhz" };
++	struct a7a_cpupll_cap *caps[] = { &a7a_cap_l, &a7a_cap_b };
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(caps); i++) {
++		struct a7a_cpupll_cap *cap = caps[i];
++		unsigned long n;
++		u32 mhz;
++
++		cap->n_max = cap->pll->n.max;
++		cap->max_rate = cap->pll->max_rate;
++		cap->pll->vco_n_max = cap->n_max;
++		if (of_property_read_u32(np, props[i], &mhz) || !mhz)
++			continue;
++		n = a7a_cpupll_cap_n(cap, mhz, dcxo_hz);
++		if (!n) {
++			pr_warn("a7a cpupll: device tree %s = <%u> is not a limit above Allwinner's %u MHz up to %u: ignored\n",
++				props[i], mhz, cap->max_rate / 1000000, A7A_CPUPLL_TEST_MAX_MHZ);
++			continue;
++		}
++		cap->pll->n.max = n;
++		cap->pll->max_rate = n * dcxo_hz;
++		cap->mhz = mhz;
++		pr_info("a7a cpupll: %s limit %lu MHz (multiplier max %lu) from the device tree (%s)\n",
++			cap->pll->common.hw.init->name, n * dcxo_hz / 1000000, n, props[i]);
++	}
++}
++
++/* after a successful sunxi_ccu_probe(): the clk handles that set a PLL back when its limit is lowered; arm the knob */
++static void a7a_cpupll_cap_arm(unsigned long dcxo_hz)
++{
++	struct a7a_cpupll_cap *caps[] = { &a7a_cap_l, &a7a_cap_b };
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(caps); i++) {
++		struct a7a_cpupll_cap *cap = caps[i];
++
++		cap->clk = clk_hw_get_clk(&cap->pll->common.hw, "a7a-cap");
++		if (IS_ERR(cap->clk)) {
++			pr_err("a7a cpupll: no clk handle for %s (%ld): the knob stays off, the limits stay as registered\n",
++			       clk_hw_get_name(&cap->pll->common.hw), PTR_ERR(cap->clk));
++			return;
++		}
++	}
++	a7a_dcxo_hz = dcxo_hz;
++}
++
+ static void sunxi_vco_range_self_adaption(struct device *dev, int dcxo)
+ {
+ 	if (dcxo == 19200000) {
+@@ -253,6 +411,7 @@
+ 	int i;
+ 	struct clk *dcxo;
+ 	int dcxo_rate;
++	int ret;
+ 
+ 	reg = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(reg))
+@@ -307,7 +466,10 @@
+ 	set_reg(reg + SUN60IW2_CPU_B_REG, 0x3, 3, 24);
+ 	set_reg(reg + SUN60IW2_CPU_DSU_REG, 0x3, 3, 24);
+ 
+-	sunxi_ccu_probe(pdev->dev.of_node, reg, &cpupll_desc);
++	a7a_cpupll_cap_prepare(pdev->dev.of_node, dcxo_rate);
++	ret = sunxi_ccu_probe(pdev->dev.of_node, reg, &cpupll_desc);
++	if (!ret)
++		a7a_cpupll_cap_arm(dcxo_rate);
+ 
+ 	sunxi_info(NULL, "sunxi pll_cpu driver version: %s\n", SUNXI_CPUPLL_CCU_VERSION);
+ 

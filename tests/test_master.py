@@ -2,6 +2,7 @@
 tools/master-filter.rules is run here with the real rsync over a model of the working card, as an ordinary user:
 the rule file is the whole privacy decision, and a path it excludes is never read into the new filesystem."""
 
+import getpass
 import shutil
 import subprocess
 import tempfile
@@ -52,13 +53,30 @@ GONE = [
     "var/lib/plocate/plocate.db", "var/lib/mlocate/mlocate.db", "var/lib/logrotate/logrotate.status",
     # leftovers of the bring-up, and caches of a remote's catalogue
     "etc/a7a/disabled/_etc_profile.d_91-powervr-mesa.sh", "usr/lib/firmware/powervr/rogue_36.56.104.183_v1.fw.ddk-bak",
+    # the owner's board's codec, fan wiring and interconnect from every start, and their services' links
+    "etc/a7a/codec", "etc/a7a/fan", "etc/a7a/nsi-boot", "etc/a7a/nsi-boot-7x",
+    "etc/modprobe.d/a7a-gpu.conf", "etc/modprobe.d/a7a-npu.conf", "var/lib/a7a/codec/linux-image-6.6.98-a7a.202609091931.dtb",
+    "etc/systemd/system/multi-user.target.wants/a7a-codec.service", "etc/systemd/system/multi-user.target.wants/a7a-fan.service",
+    "etc/systemd/system/multi-user.target.wants/a7a-nsi.service",
     "var/lib/flatpak/appstream/fedora/aarch64/active/appstream.xml.gz", "var/lib/flatpak/oci/fedora.index.gz",
+    # left on the owner's card by the Linux 7.x trials and by his own setup (the card of 2026-12-10), with the links
+    # that started their units
+    "opt/mesa-26.3/lib64/dri/libdril_dri.so", "etc/a7a-next-boot.conf", "etc/systemd/system/a7a-next-boot-restore.service",
+    "etc/systemd/system/sysinit.target.wants/a7a-next-boot-restore.service", "var/lib/a7a-next-boot/lock",
+    "usr/lib/firmware/aic8800_fw/USB/aic8800D80", "etc/NetworkManager/dispatcher.d/50-ipv6-prefix-guard",
+    "etc/systemd/system/ipv6-prefix-guard.service", "etc/systemd/system/ipv6-prefix-guard.timer",
+    "etc/systemd/system/timers.target.wants/ipv6-prefix-guard.timer", "usr/local/lib/revc-es-first-shim.so",
+    "var/lib/a7a/boot-area-before-ram.img",
+    "usr/lib/linux-image-6.6.98-a7apvr.202609091821/allwinner/sun60i-a733-cubie-a7a.dtb.before-fan12v",
 ]
 # directories whose own NAMES are the data: gone too
 GONE_DIRS = ["var/log/journal/5e1f0c0ffee0a7a0f00d0123456789ab", "var/lib/bluetooth/AA:BB:CC:DD:EE:FF", "var/lib/plasmalogin/.config",
              "var/cache/libdnf5/fedora-0123abcd", "var/spool/abrt/ccpp-2026-11-15-20:44:26.1-680351", "home/radxa/.ssh",
              "home/radxa/gluetest", "root/.ssh", "mnt/usb", "etc/a7a/disabled", "usr/lib/sysimage/libdnf5/offline",
-             "var/lib/flatpak/appstream/fedora"]
+             "var/lib/flatpak/appstream/fedora",
+             # the 7.x next-start tool's state; what a7a-clock keeps of this card and the grow marker (the tools make
+             # the directory when they need it)
+             "var/lib/a7a-next-boot", "var/lib/a7a"]
 # the system itself: all of it arrives
 KEPT = [
     "usr/bin/kwin_wayland", "usr/lib64/libkwin.so.6", "usr/lib/sysimage/rpm/rpmdb.sqlite", "usr/local/bin/a7a-extlinux",
@@ -72,6 +90,10 @@ KEPT = [
     "var/lib/systemd/catalog/database", "var/lib/alsa/asound.state",
     "usr/lib/sysimage/libdnf5/packages.toml", "usr/lib/sysimage/libdnf5/nevras.toml", "var/lib/plocate/CACHEDIR.TAG",
     "boot/grub2/fonts/unicode.pf2", "usr/lib/firmware/powervr/rogue_36.56.104.183_v1.fw", "etc/a7a/pvrsrvkm-fdinfo-fixed",
+    # beside what the rules of 2026-12-10 leave behind: the kernel package's own tree, the shim of today, the WiFi
+    # firmware the 6.6 driver loads
+    "usr/lib/linux-image-6.6.98-a7apvr.202609091821/allwinner/sun60i-a733-cubie-a7a.dtb",
+    "usr/lib/efi/shim/16.1-7/EFI/BOOT/BOOTAA64.EFI", "usr/lib/firmware/aic8800D80/fw_patch_8800d80_u02.bin",
 ]
 # directories that must be there although what was in them is not (services fail without them: the empty /var of
 # 2026-11-15), and mount points
@@ -81,7 +103,11 @@ KEPT_DIRS = ["home/radxa", "root", "tmp", "proc", "sys", "dev", "run", "mnt", "m
              "var/lib/samba/private", "var/lib/sss/db", "var/lib/systemd/coredump", "var/lib/AccountsService/users",
              "var/lib/private/systemd/journal-upload", "etc/NetworkManager/system-connections", "etc/cups/ppd", "etc/cups/ssl",
              "var/lib/rpm-state", "var/lib/gssproxy/rcache", "var/lib/plocate", "var/lib/logrotate", "var/lib/unbound",
-             "var/lib/flatpak/appstream", "var/lib/flatpak/oci", "boot/grub2"]
+             "var/lib/flatpak/appstream", "var/lib/flatpak/oci", "boot/grub2",
+             # empty directories the 7.x trials' builds and the package updates left (2026-12-10): not left out (a rule
+             # would drop what a package ships there one day); tools/master-allow.rules lets them in as directories
+             "usr/lib/efi/shim/16.1-5/EFI/BOOT", "usr/lib64/udev/rules.d", "usr/lib64/qt6/plugins/plasma/kcminit",
+             "usr/share/cmake/SPIRV-Headers", "usr/lib/systemd/user/timers.target.wants", "usr/lib/firmware/aic8800_fw/USB"]
 
 
 @unittest.skipUnless(shutil.which("rsync"), "rsync is not installed")
@@ -266,19 +292,7 @@ class TestCanaryPlaces(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         t = Path(self.tmp.name)
-        tree = t / "tree"
-        for rel, text in (("usr/share/doc/pkg/README", "see the changelog-of-the-package for details\n" * 50),
-                          ("usr/lib/sysimage/history.db", "dnf install changelog-of-the-package\n" * 50),
-                          ("etc/secret.conf", "psk=correct horse battery staple\n"),
-                          ("usr/share/doc/pkg/NOTES", "built in /home/builder/project\n")):
-            (tree / rel).parent.mkdir(parents=True, exist_ok=True)
-            (tree / rel).write_text(text)
-        fs = t / "fs.img"
-        with open(fs, "wb") as f:
-            f.truncate(32 * 1024 * 1024)
-        subprocess.run(["mkfs.ext4", "-q", "-F", "-b", "4096", "-d", str(tree), str(fs)], check=True, capture_output=True)
-        self.img = t / "image.img"                   # the filesystem behind two megabytes of "boot firmware"
-        self.img.write_bytes(b"\0" * 1000 + b"firmware says correct horse battery staple" + b"\0" * (self.OFFSET - 1042) + fs.read_bytes())
+        self.make_image()
         self.can = t / "canaries.txt"
         self.can.write_bytes(b"wifi-psk\tcorrect horse battery staple\nsoft:history-word\tchangelog-of-the-package\n")
         self.owned = t / "owned.txt"
@@ -287,13 +301,36 @@ class TestCanaryPlaces(unittest.TestCase):
         self.ghost.write_text("/usr/lib/sysimage/history.db\n")
         self.report = t / "report.txt"
 
+    def make_image(self, more=()):
+        """The image: a real ext4 of these files (and `more`) behind two megabytes of "boot firmware"."""
+        t = Path(self.tmp.name)
+        tree = t / "tree"
+        shutil.rmtree(tree, ignore_errors=True)
+        for rel, text in (("usr/share/doc/pkg/README", "see the changelog-of-the-package for details\n" * 50),
+                          ("usr/lib/sysimage/history.db", "dnf install changelog-of-the-package\n" * 50),
+                          ("etc/secret.conf", "psk=correct horse battery staple\n"),
+                          ("usr/share/doc/pkg/NOTES", "built in /home/builder/project\n"),
+                          ("usr/lib/firewalld/zones/home-network-zone.xml", "<zone/>\n"),
+                          ("usr/lib/sysimage/rpm/rpmdb.sqlite", "files /usr/lib/firewalld/zones/home-network-zone.xml\n"),
+                          *more):
+            (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+            (tree / rel).write_text(text)
+        fs = t / "fs.img"
+        fs.unlink(missing_ok=True)
+        with open(fs, "wb") as f:
+            f.truncate(32 * 1024 * 1024)
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-b", "4096", "-d", str(tree), str(fs)], check=True, capture_output=True)
+        self.img = t / "image.img"
+        self.img.write_bytes(b"\0" * 1000 + b"firmware says correct horse battery staple" + b"\0" * (self.OFFSET - 1042) + fs.read_bytes())
+
     def tearDown(self):
         self.tmp.cleanup()
 
-    def scan(self, *extra):
+    def scan(self, *extra, mapped=True):
         import sys
+        offset = ["--fs-offset", str(self.OFFSET)] if mapped else []
         return subprocess.run([sys.executable, str(P / "tools" / "master-canary.py"), str(self.img), "--canaries", str(self.can),
-                               "--fs-offset", str(self.OFFSET), "--report", str(self.report), *extra], capture_output=True, text=True, timeout=120)
+                               *offset, "--report", str(self.report), *extra], capture_output=True, text=True, timeout=120)
 
     def test_hits_are_named_by_file_and_outside_the_filesystem(self):
         r = self.scan("--note", "/home/builder")
@@ -329,6 +366,78 @@ class TestCanaryPlaces(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("package text network-address: canary line 1: 100 time(s)", r.stdout)
         self.assertIn("nothing of the owner's alone", r.stdout)
+
+    def test_the_name_of_a_packages_own_file_is_the_packages_text_wherever_it_is(self):
+        # 2026-12-10: the owner's clipboard held the name of a zone firewalld ships (its file's name without .xml). The
+        # package database names the file and the zones directory holds the name: neither is a package's verified
+        # file, and the name is in every Fedora image
+        pristine = Path(self.tmp.name) / "pristine.txt"
+        for name in (b"home-network-zone", b"home-network-zone.xml"):      # (one at a time: grep names the longest match)
+            self.can.write_bytes(b"clipboard\t" + name + b"\n")
+            pristine.write_text("/usr/share/doc/pkg/README\n")
+            r = self.scan("--pristine", str(pristine))
+            self.assertEqual(r.returncode, 1, r.stdout)                 # no package's file of that name: the owner's
+            self.assertIn("FOUND clipboard: canary line 1:", r.stdout)
+            pristine.write_text("/usr/share/doc/pkg/README\n/usr/lib/firewalld/zones/home-network-zone.xml\n")
+            r = self.scan("--pristine", str(pristine))
+            self.assertEqual(r.returncode, 0, r.stdout)
+            self.assertIn("package name clipboard: canary line 1:", r.stdout)
+            self.assertNotIn("FOUND", r.stdout)
+            self.assertNotIn("home-network-zone", r.stdout)             # the string itself is never printed
+            self.assertIn("rpmdb.sqlite", self.report.read_text())      # where it is goes into the report, as for a hit
+
+    def test_a_packages_file_name_on_the_clipboard_still_counts_anywhere_else_or_unmapped(self):
+        pristine = Path(self.tmp.name) / "pristine.txt"
+        pristine.write_text("/usr/lib/firewalld/zones/home-network-zone.xml\n")
+        self.can.write_bytes(b"clipboard\thome-network-zone\n")
+        # unmapped (no --fs-offset): nothing tells where it is, so it counts
+        r = self.scan("--pristine", str(pristine), mapped=False)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("FOUND clipboard: canary line 1:", r.stdout)
+        # also in a file of the machine's own: that place is the owner's, the build fails
+        self.make_image(more=[("home/radxa/notes.txt", "copied home-network-zone for the firewall\n")])
+        r = self.scan("--pristine", str(pristine))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("FOUND clipboard: canary line 1:", r.stdout)
+        self.assertIn("1 in /home/radxa/notes.txt", self.report.read_text())
+        # in the directory of a package's OTHER file: that directory holds no package file of that name
+        pristine.write_text("/usr/lib/firewalld/zones/home-network-zone.xml\n/usr/share/doc/pkg/README\n")
+        self.make_image(more=[("usr/share/doc/pkg/home-network-zone", "")])
+        r = self.scan("--pristine", str(pristine))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("1 in /usr/share/doc/pkg", self.report.read_text())
+
+    def test_only_the_clipboard_and_only_whole_names(self):
+        pristine = Path(self.tmp.name) / "pristine.txt"
+        pristine.write_text("/usr/lib/firewalld/zones/home-network-zone.xml\n")
+        # a network's password that happens to be a package file's name (password.mod, a time zone's city) is the owner's
+        self.can.write_bytes(b"wifi-psk\thome-network-zone\n")
+        r = self.scan("--pristine", str(pristine))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("FOUND wifi-psk: canary line 1:", r.stdout)
+        # part of a name is not the name; nor is the name in other letter case
+        for part in (b"home-network", b"network-zone", b"HOME-NETWORK-ZONE"):
+            self.make_image(more=[("usr/lib/sysimage/rpm/Index.db", "HOME-NETWORK-ZONE\n")])
+            self.can.write_bytes(b"clipboard\t" + part + b"\n")
+            r = self.scan("--pristine", str(pristine))
+            self.assertEqual(r.returncode, 1, (part, r.stdout))
+            self.assertIn("FOUND clipboard: canary line 1:", r.stdout)
+        # only the last extension goes: a file home-network-zone.xml.gz does not make "home-network-zone" a name
+        pristine.write_text("/usr/lib/firewalld/zones/home-network-zone.xml.gz\n")
+        self.make_image(more=[("usr/lib/firewalld/zones/home-network-zone.xml.gz", "x\n")])
+        self.can.write_bytes(b"clipboard\thome-network-zone\n")
+        r = self.scan("--pristine", str(pristine))
+        self.assertEqual(r.returncode, 1, r.stdout)
+
+    def test_a_string_that_only_contains_a_packages_file_name_still_counts(self):
+        # the rule is about names, not about strings that merely hold one: a command line with a file name in it is
+        # the owner's
+        self.can.write_bytes(b"history\tfiles /usr/lib/firewalld/zones/home-network-zone.xml\n")
+        pristine = Path(self.tmp.name) / "pristine.txt"
+        pristine.write_text("/usr/lib/firewalld/zones/home-network-zone.xml\n")
+        r = self.scan("--pristine", str(pristine))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("FOUND history: canary line 1:", r.stdout)
 
     def test_the_places_stay_in_the_private_report(self):
         # where a string was found can be the string (a directory named by an address): build logs are world-readable
@@ -409,6 +518,23 @@ class TestAudit(unittest.TestCase):
         self.assertIn("/usr/share/pkg/file7", pristine)
         for not_pristine in ("/etc/dnf/dnf.conf", "/etc/hosts", "/etc/passwd", "/etc/machine-id", "/usr/share/pkg", "/boot/extlinux/extlinux.conf"):
             self.assertNotIn(not_pristine, pristine)
+
+    def test_the_leftovers_of_the_card_of_2026_12_10_that_are_let_in(self):
+        # empty directories of the 7.x trials and of package updates, TuneD's drop-in, man's formatted pages
+        dirs = ["d 2 /usr/lib64/udev", "d 2 /usr/lib64/udev/rules.d", "d 2 /usr/share/cmake/SPIRV-Headers", "d 2 /usr/lib/efi/shim/16.1-5",
+                "d 2 /usr/lib/efi/shim/16.1-5/EFI", "d 2 /usr/lib/efi/shim/16.1-5/EFI/BOOT", "d 2 /usr/lib/efi/shim/16.1-5/EFI/fedora",
+                "d 2 /usr/lib/firmware/aic8800_fw", "d 2 /usr/lib/firmware/aic8800_fw/USB", "d 2 /var/cache/man/ar", "d 2 /var/cache/man/ar/cat1",
+                "d 2 /usr/lib64/qt6/plugins/plasma/kcminit", "d 2 /usr/lib/systemd/user/timers.target.wants"]
+        tuned_owned = ["0 4294967260 /etc/systemd/system.conf.d/00-tuned.conf"]
+        tuned = ["d 2 /etc/systemd/system.conf.d", "f 1 /etc/systemd/system.conf.d/00-tuned.conf"]
+        r = self.audit(more_owned=tuned_owned, more_present=dirs + tuned)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # as directories only: a file in one still stops the build, and so does the link the filter leaves out
+        for stray in ("f 1 /usr/lib64/udev/rules.d/99-mine.rules", "l 1 /usr/lib/firmware/aic8800_fw/USB/aic8800D80",
+                      "f 1 /usr/lib/efi/shim/16.1-5/EFI/BOOT/BOOTAA64.EFI"):
+            r = self.audit(more_owned=tuned_owned, more_present=dirs + tuned + [stray])
+            self.assertEqual(r.returncode, 1, stray)
+            self.assertIn(stray.split(" ", 2)[2], self.loose(r))
 
     def test_the_modules_an_image_adds_to_a_kernel_are_let_in_and_nothing_beside_them(self):
         # exFAT, ISO 9660 and uinput in extra/a7a (tools/master-image.sh); the kernel package owns extra/ (aic8800)
@@ -687,6 +813,134 @@ class TestSharedImageFiles(unittest.TestCase):
         self.assertNotRegex(text, r"/dev/(sd[a-z]|mmcblk|nvme)")
         for op in ("flash", "fsck-rootfs", "grow-rootfs", "restore-firmware", "boot-type", "read-card"):
             self.assertNotIn(f"$PRIV {op}", text)
+
+
+# a stand-in for rpm: the card's database (--root ... -qf) and the packages' headers (-qp) from a JSON file
+# and for rpm2cpio: the package's payload is the text the JSON file gives it
+FAKE_RPM2CPIO = r'''#!/usr/bin/env python3
+import json, os, sys
+db = json.load(open(os.environ["FAKE_RPM_DB"])); sys.stdout.write(db["rpms"].get(os.path.basename(sys.argv[1]), {}).get("payload", "Linux version x (builder@a7a-fedora)"))
+'''
+FAKE_RPM = r'''#!/usr/bin/env python3
+import json, os, sys
+db = json.load(open(os.environ["FAKE_RPM_DB"])); a = sys.argv[1:]
+qf = a[a.index("--qf") + 1] if "--qf" in a else ""
+if "--root" in a:
+    k = a[-1].rsplit("/vmlinuz-", 1)[1]
+    if k not in db["card"]: sys.exit(1)
+    owners = db["card"][k] if isinstance(db["card"][k][0], list) else [db["card"][k]]
+    for name, nevra in owners: print(qf.replace("%{NAME}", name).replace("%{NEVRA}", nevra).replace("\\n", "\n"), end="")
+    sys.exit(0)
+f = os.path.basename(a[-1]); pkg = db["rpms"].get(f)
+if pkg is None: sys.exit(1)
+if "-qpl" in a: print("/boot/vmlinuz-" + pkg["rel"]); print("/usr/lib/modules/" + pkg["rel"]); sys.exit(0)
+print(qf.replace("%{NAME}", pkg["name"]).replace("%{BUILDHOST}", pkg["host"]), end="")
+'''
+
+
+class TestKernelSwap(unittest.TestCase):
+    """A7A_KERNEL_RPMS (tools/master-image.sh): which builds take the place of the card's kernels, and which is the default."""
+    CARD = {"6.6.98-a7a.202612102018": ["kernel-a7a", "kernel-a7a-6.6.98_a7a.202612102018-202612102020.aarch64"],
+            "6.6.98-a7apvr.202609091821": ["kernel-a7apvr", "kernel-a7apvr-6.6.98_a7apvr.202609091821-202609091823.aarch64"]}
+    A7A = "kernel-a7a-6.6.98_a7a.202612131950-202612131955.aarch64.rpm"
+    PVR = "kernel-a7apvr-6.6.98_a7apvr.202612132010-202612132015.aarch64.rpm"
+    RPMS = {A7A: {"name": "kernel-a7a", "host": "a7a-fedora", "rel": "6.6.98-a7a.202612131950"},
+            PVR: {"name": "kernel-a7apvr", "host": "a7a-fedora", "rel": "6.6.98-a7apvr.202612132010"},
+            "kernel-a7a-old-host.aarch64.rpm": {"name": "kernel-a7a", "host": "laptop", "rel": "6.6.98-a7a.1"},
+            "a7a-panel-1-1.aarch64.rpm": {"name": "a7a-panel", "host": "a7a-fedora", "rel": "x"},
+            # a build from before 2026-12-13: same build host, the user in its build stamp and module paths
+            "kernel-a7a-6.6.98_a7a.202612102018-202612102020.aarch64.rpm": {"name": "kernel-a7a", "host": "a7a-fedora", "rel": "6.6.98-a7a.1210",
+                "payload": f"Linux version 6.6.98-a7a.1210 ({getpass.getuser()}@a7a-fedora) ... /home/{getpass.getuser()}/Projects/x.c"}}
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.t)
+        (self.t / "bin").mkdir(); (self.t / "out" / "rpms").mkdir(parents=True); (self.t / "card").mkdir()
+        for name, text in (("rpm", FAKE_RPM), ("rpm2cpio", FAKE_RPM2CPIO)):
+            (self.t / "bin" / name).write_text(text); (self.t / "bin" / name).chmod(0o755)
+        for f in self.RPMS: (self.t / "out" / "rpms" / f).write_text("")
+        (self.t / "elsewhere.aarch64.rpm").write_text("")
+        text = (P / "tools" / "master-image.sh").read_text()
+        start = text.index('KSWAP_NEW=(); KSWAP_OLD=(); OLD_REL=""')
+        self.block = text[start:text.index("# the DSU clock modules must exist", start)]
+
+    def run_block(self, rpms, keep="6.6.98-a7a.202612102018 6.6.98-a7apvr.202609091821", default="6.6.98-a7a.202612102018", card=None):
+        import json, os
+        (self.t / "db.json").write_text(json.dumps({"card": card or self.CARD, "rpms": self.RPMS}))
+        script = (f'set -euo pipefail\nOUT={self.t}/out; S={self.t}/card; KEEP=" {keep}"; REL_DEF={default}\n' + self.block +
+                  '\necho "KEEP=$KEEP"; echo "REL_DEF=$REL_DEF"; echo "OLD=${KSWAP_OLD[*]}"; echo "NEW=${KSWAP_NEW[*]##*/}"; '
+                  'echo "OLD_REL=$OLD_REL"; echo "DEF_RPM=${KDEF_RPM:-}"\n')
+        env = dict(os.environ, PATH=f"{self.t}/bin:{os.environ['PATH']}", FAKE_RPM_DB=str(self.t / "db.json"))
+        if rpms is not None: env["A7A_KERNEL_RPMS"] = " ".join(rpms)
+        else: env.pop("A7A_KERNEL_RPMS", None)
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env)
+        out = dict(l.split("=", 1) for l in r.stdout.splitlines() if "=" in l and l.split("=", 1)[0].isupper())
+        return r, out
+
+    def path(self, f):
+        return str(self.t / "out" / "rpms" / f)
+
+    def test_both_kernels_give_way_and_the_default_stays_with_its_package(self):
+        r, out = self.run_block([self.path(self.PVR), self.path(self.A7A)])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(out["KEEP"].split(), ["6.6.98-a7a.202612131950", "6.6.98-a7apvr.202612132010"])
+        self.assertEqual(out["REL_DEF"], "6.6.98-a7a.202612131950")
+        self.assertEqual(out["DEF_RPM"], self.path(self.A7A))
+        self.assertEqual(out["OLD"].split(), [v[1] for v in self.CARD.values()])
+        self.assertEqual(out["OLD_REL"].split(), list(self.CARD))
+
+    def test_a_card_that_boots_the_open_stack_keeps_booting_it(self):
+        r, out = self.run_block([self.path(self.A7A), self.path(self.PVR)], default="6.6.98-a7apvr.202609091821")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(out["REL_DEF"], "6.6.98-a7apvr.202612132010")
+        self.assertEqual(out["DEF_RPM"], self.path(self.PVR))
+
+    def test_without_the_variable_nothing_changes(self):
+        r, out = self.run_block(None)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(out["KEEP"].split(), list(self.CARD)); self.assertEqual(out["REL_DEF"], "6.6.98-a7a.202612102018")
+        self.assertEqual(out["OLD"], "")
+
+    def test_a_card_kernel_with_no_replacement_stops_the_build(self):
+        r, _ = self.run_block([self.path(self.A7A)])
+        self.assertNotEqual(r.returncode, 0); self.assertIn("nothing takes the place of the card's kernel-a7apvr", r.stdout)
+
+    def test_a_replacement_for_a_kernel_the_card_does_not_have_stops_the_build(self):
+        r, _ = self.run_block([self.path(self.A7A), self.path(self.PVR)], keep="6.6.98-a7a.202612102018",
+                              card={k: v for k, v in self.CARD.items() if v[0] == "kernel-a7a"})
+        self.assertNotEqual(r.returncode, 0); self.assertIn("the card has no kernel-a7apvr", r.stdout)
+
+    def test_packages_that_are_not_todays_kernel_builds_stop_the_build(self):
+        for rpms, says in (([str(self.t / "elsewhere.aarch64.rpm"), self.path(self.PVR)], "is not a package under"),
+                           ([self.path("kernel-a7a-old-host.aarch64.rpm"), self.path(self.PVR)], "names another build host"),
+                           ([self.path("a7a-panel-1-1.aarch64.rpm"), self.path(self.PVR)], "is not a kernel-a7a or kernel-a7apvr package"),
+                           ([self.path(self.A7A), self.path(self.A7A), self.path(self.PVR)], "two kernel-a7a packages"),
+                           ([self.path("kernel-a7a-missing.aarch64.rpm"), self.path(self.PVR)], "no such package")):
+            r, _ = self.run_block(rpms)
+            self.assertNotEqual(r.returncode, 0, rpms); self.assertIn(says, r.stdout, rpms)
+
+    def test_a_build_that_is_on_the_card_already_stops_the_build(self):
+        card = dict(self.CARD); card["6.6.98-a7a.202612131950"] = ["kernel-a7a", "kernel-a7a-6.6.98_a7a.202612131950-1.aarch64"]
+        r, _ = self.run_block([self.path(self.A7A), self.path(self.PVR)], card=card,
+                              keep="6.6.98-a7a.202612102018 6.6.98-a7apvr.202609091821 6.6.98-a7a.202612131950")
+        self.assertNotEqual(r.returncode, 0); self.assertIn("is on the card already", r.stdout)
+
+    def test_an_earlier_build_that_still_names_the_user_stops_the_build(self):
+        r, _ = self.run_block([self.path("kernel-a7a-6.6.98_a7a.202612102018-202612102020.aarch64.rpm"), self.path(self.PVR)])
+        self.assertNotEqual(r.returncode, 0); self.assertIn("still names the build machine's user", r.stdout)
+        self.assertIn(f"/home/{getpass.getuser()}/", r.stdout); self.assertIn(f"({getpass.getuser()}@", r.stdout)
+
+    def test_two_builds_of_one_release_on_the_card_both_go(self):
+        card = dict(self.CARD); a7a = card["6.6.98-a7a.202612102018"]
+        card["6.6.98-a7a.202612102018"] = [a7a, ["kernel-a7a", "kernel-a7a-6.6.98_a7a.202612102018-202612110900.aarch64"]]
+        r, out = self.run_block([self.path(self.A7A), self.path(self.PVR)], card=card)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(out["OLD"].split(), [a7a[1], "kernel-a7a-6.6.98_a7a.202612102018-202612110900.aarch64",
+                                              self.CARD["6.6.98-a7apvr.202609091821"][1]])
+        self.assertEqual(out["REL_DEF"], "6.6.98-a7a.202612131950"); self.assertEqual(out["DEF_RPM"], self.path(self.A7A))
+
+    def test_a_path_in_a_directory_that_does_not_exist_is_named(self):
+        r, _ = self.run_block([str(self.t / "out" / "rpms" / "gone" / self.A7A), self.path(self.PVR)])
+        self.assertNotEqual(r.returncode, 0); self.assertIn("no such package", r.stdout)
 
 
 if __name__ == "__main__":

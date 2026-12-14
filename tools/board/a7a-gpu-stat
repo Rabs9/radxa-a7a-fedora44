@@ -5,8 +5,75 @@
 #   gpu_load    utilisation in percent (the driver's own average)
 #   gpu_3d, gpu_geom, gpu_cdm   the same for the 3D (pixels), geometry and compute units
 #   gpu_mem_mb  GPU memory allocated by all programs, in MiB
-# Nothing at all when the driver is not there (the open-stack boot entries). Read-only. Run through sudo; the drop-in
-# /etc/sudoers.d/a7a-gpu-stat keeps those runs out of the journal, since the panel asks every 2 s while it is open.
+#   ram_mhz     the memory PLL's clock (PLL_DDR), the memory's clock now; the panel shows it on Linux 7.x
+#   nsi_mhz, mbus_mhz   the main interconnect's and the memory bus's clocks (CCU registers, through /dev/mem: the clock
+#               framework does not see a7a-clock's switches), also on boots without the driver
+#   ram_boot    the memory clock the boot firmware trains at power-on (the boot0 at sector 256 of the SD card, as
+#               a7a-clock ram-boot writes it), when the system started from that card and its boot0 checks
+#   nsi_boot    NSI from every start as chosen for the running kernel (a7a-clock nsi boot: 600 or 800; on Linux 7.x
+#               800 only with --7x), nsi_dt as the running device tree has
+#               it (not printed on a tree without the NSI node); the two differ until the restart that applies a choice
+#   nsi_boot66  NSI from every start as chosen for the vendor's 6.6 trees, only when it is not nsi_boot (Linux 7.x
+#               with 800 chosen for 6.6 only)
+#   nsi_boot7x  on the vendor's 6.6 kernel, 800 when it was chosen for the Linux 7.x trees too (a7a-clock nsi boot 800
+#               --7x); not printed otherwise
+#   dsu_mhz     the L3 cache's (DSU's) clock now; with the dsu_dyn module it follows the load
+# The GPU's lines are not printed when the driver is not there (the open-stack boot entries). Read-only. Run through
+# sudo; the drop-in /etc/sudoers.d/a7a-gpu-stat keeps those runs out of the journal, since the panel asks every 2 s.
+python3 -I - "${A7A_MEM:-/dev/mem}" 2> /dev/null <<'PY' || true
+import mmap, os, struct, sys
+m = mmap.mmap(os.open(sys.argv[1], os.O_RDONLY | os.O_SYNC), 4096, prot=mmap.PROT_READ, offset=0x02002000)
+p = struct.unpack_from("<I", m, 0x0A0)[0]       # PLL_PERI0, whose taps feed both (as a7a-clock's bus_reg reads it)
+vco = 24 * (((p >> 8) & 0xFF) + 1)
+t800, t2x, t480 = vco // (((p >> 16) & 7) + 1), vco // (((p >> 20) & 7) + 1), vco // (((p >> 2) & 7) + 1)
+d = struct.unpack_from("<I", m, 0x020)[0]        # PLL_DDR, the memory PLL (a7a-clock's NSI 1068, MBUS 712 / 1068)
+ddr = 0 if struct.unpack_from("<I", m, 0x028)[0] >> 31 else 24 * (((d >> 8) & 0xFF) + 1) // (((d >> 20) & 7) + 1)
+if ddr:
+    print("ram_mhz=%d" % ddr)                    # the memory PLL: the memory's clock (Linux 7.x has no devfreq for it)
+for key, off, src in (("nsi_mhz", 0x580, {0: 24, 1: ddr, 2: t800, 3: t2x // 2, 4: t480}),
+                      ("mbus_mhz", 0x588, {0: 24, 1: t2x // 2, 2: ddr, 3: t480, 4: t2x // 3})):
+    v = struct.unpack_from("<I", m, off)[0]
+    s = src.get((v >> 24) & 7)
+    if s:
+        print("%s=%d" % (key, s // ((v & 31) + 1)))
+PY
+SD=${A7A_SD:-/dev/mmcblk0}
+findmnt -n -o SOURCE / 2> /dev/null | grep -q "^${SD}p" && python3 -I - "$SD" 2> /dev/null <<'PY' || true
+import struct, sys
+with open(sys.argv[1], "rb") as f:
+    f.seek(256 * 512)
+    b = f.read(0x100000)
+if b[4:12] == b"eGON.BT0":
+    stored, length = struct.unpack("<II", b[12:20])
+    if 2 * 512 + 118 <= length <= len(b) and length % 4 == 0:
+        body = bytearray(b[:length])
+        body[12:16] = struct.pack("<I", 0x5F0A6C39)
+        if sum(struct.unpack("<%dI" % (length // 4), bytes(body))) & 0xFFFFFFFF == stored:
+            print("ram_boot=%d" % struct.unpack("<H", b[1140:1142])[0])
+PY
+nb=600; [ "$(cat /etc/a7a/nsi-boot 2> /dev/null)" = 800 ] && nb=800
+nb66=$nb; nb7x=600; ml=
+[ "$nb" = 800 ] && [ "$(cat /etc/a7a/nsi-boot-7x 2> /dev/null)" = 800 ] && nb7x=800
+# Linux 7.x trees take 800 only when it was chosen for them too (a7a-clock nsi boot 800 --7x)
+case "$(uname -r)" in [7-9].*|[1-9][0-9].*) ml=1; nb=$nb7x ;; esac
+echo "nsi_boot=$nb"
+f=/sys/firmware/devicetree/base/soc@3000000/nsi-controller@2020000/clock-frequency
+b=/sys/firmware/devicetree/base/soc/clock-controller@2002000
+if [ -r "$f" ]; then
+  od -An -tu4 --endian=big "$f" | awk 'NF == 2 { printf "nsi_dt=%d\n", $2 / 1000000 }'
+elif [ -r "$b/assigned-clock-parents" ] && [ -r "$b/assigned-clocks" ] && [ -r "$b/assigned-clock-rates" ]; then
+  # Linux 7.x: the CCU's assigned NSI rate (clock 276), in a tree that names NSI's source (as a7a-clock's nsi_dt_running)
+  awk -v c="$(od -An -tu4 --endian=big "$b/assigned-clocks" | xargs)" -v r="$(od -An -tu4 --endian=big "$b/assigned-clock-rates" | xargs)" \
+    'BEGIN { n = split(c, a, " "); split(r, q, " "); for (k = 2; k <= n; k += 2) if (a[k] == 276) { printf "nsi_dt=%d\n", q[k / 2] / 1000000; exit } }'
+fi
+[ "$nb66" = "$nb" ] || echo "nsi_boot66=$nb66"
+[ -n "$ml" ] || [ "$nb7x" = 600 ] || echo "nsi_boot7x=$nb7x"
+# the L3's clock now from the clock framework's debugfs (6.6 names it cpu_dsu, Linux 7.x cpu-dsu); dsu_dyn moves it
+for c in /sys/kernel/debug/clk/cpu_dsu /sys/kernel/debug/clk/cpu-dsu; do
+  [ -r "$c/clk_rate" ] || continue
+  awk '$1 ~ /^[0-9]+$/ && $1 > 0 { printf "dsu_mhz=%d\n", $1 / 1000000 + 0.5 } { exit }' "$c/clk_rate"
+  break
+done
 D=/sys/kernel/debug/pvr
 [ -r "$D/status" ] || exit 0
 awk -F: '

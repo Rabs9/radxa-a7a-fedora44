@@ -5,27 +5,42 @@
 # status                       show all clocks, voltages, temps
 # check                        compare every clock with what the image promises (/etc/a7a-image-variant) and with
 #                              what the hardware offers: PASS/WARN/FAIL per domain, changes nothing
-# gpu <MHz> [mV]               set GPU clock + rail voltage (boot entry; reboot to apply).
+# gpu <MHz> [mV]               set GPU clock + rail voltage (boot entry; reboot to apply). 1152 @ 920 mV ran games best
+#                              on this board (2026-12-06); 1200 needs 960; above 1200 it warns.
 #                              mV optional -> sensible default per clock. UNDERVOLT = pass a lower mV.
+#                              Linux 7.x: one of the device tree's operating points, at its table's voltage, from the
+#                              next 7.x start (pvrsrvkm gpu_mhz in /etc/modprobe.d/a7a-gpu.conf)
 # ram <MHz>                    set DRAM controller freq (runtime, devfreq; see status for the
-#                              available list — 2136-firmware card: 427|854|1221|2136)
-# npu <492|852|1008>           set NPU freq (runtime, devfreq)  [1008 = qualified max for this bin]
+#                              available list — 2136-firmware card: 427|854|1221|2136). Not on Linux 7.x: the memory
+#                              runs at the boot firmware's clock there (ram-boot)
+# npu <492|852|1008>           set NPU freq (runtime, devfreq)  [1008 = qualified max for this bin]; Linux 7.x: from the
+#                              next 7.x start, each a real clock (vipcore npu_mhz in /etc/modprobe.d/a7a-npu.conf)
 #                              (the NPU scales inside its 1008 MHz module clock: the rate in effect is devfreq's
-#                              target_freq; cur_freq is the module clock and never moves)
+#                              target_freq; cur_freq is the module clock and never moves). The steps are named after
+#                              the vendor's table, not the speed: measured with the NPU's own cycle counter
+#                              (2026-11-27), 1008 runs 1008, "852" runs about 504 (1008/2), "492" about 126 (1008/8)
 # cpu <performance|schedutil|ondemand|powersave>  CPU governor (runtime)
 # cpumax <littleMHz> <bigMHz>  cap each cluster's clock (runtime; 'max' = the OPP ceiling)
 # dsu <stock|dyn|dynoc|MHz>    DSU/L3: stock 780, dynamic to the bin max (dynoc: and the 1352 rung on top), or a
-#                              fixed rung (1352 validated)
+#                              fixed rung (1352 validated; 1560 @ 1300 mV past the tested limit: --force)
+# cpu-extreme <on [--force]|off|status|trees add|remove>  the CPU steps past the tested tops (A76 2678, A55 2236 and
+#                              2288) as turbo points in the device trees (trees add, reboot), off at every start and
+#                              every profile; on --force until the next restart, then picked as caps (cpumax)
+# ram-boot <2136|2160|2184 [--force]|status>  the memory clock the boot firmware trains at power-on (reboot to apply):
+#                              2136 the oc image's; 2160/2184 rewrite the first boot0 copy (--force)
 # wifi <2.4|5|both>            lock the wifi band on the saved connection(s) (NetworkManager)
 # soak [minutes]               GPU stress soak with error/temp watch (default 10)
 # power <power-saver|balanced|performance>  what KDE's power slider means on this board (tuned runs it, through the
 #                              a7a-* tuned profiles; tuned-ppd maps the slider to them):
 #                              power-saver  governor schedutil, littles<=1196 bigs<=1508 RAM 854, dynamic DSU (= eco)
-#                              balanced     governor schedutil, full CPU, RAM full, dynamic DSU (the image's default)
-#                              performance  governor performance (clocks held at the top), RAM full, dynamic DSU
+#                              balanced     governor schedutil, littles<=2080 bigs<=2392 (the tables' top steps left
+#                                           out), RAM full, dynamic DSU (the image's default)
+#                              performance  governor schedutil, littles<=2080 bigs<=2496 (the tables' tops left out:
+#                                           see PERF_L, PERF_B), RAM full, dynamic DSU; `cpu performance` holds the
+#                                           clocks at those caps
 # profile <eco|balanced|oc|dynoc>  one-switch performance profile (CPU caps + RAM + DSU):
 #                              eco      littles<=1196 bigs<=1508 RAM 854, dynamic DSU
-#                              balanced full CPU, RAM full, dynamic DSU (bin max 1274)
+#                              balanced littles<=2080 bigs<=2392, RAM full, dynamic DSU (bin max 1274)
 #                              oc       full CPU, RAM full, DSU forced 1352 (over-bin, validated)
 #                              dynoc    full CPU, RAM full, dynamic DSU incl. the 1352 rung
 # codec <ac101|ac101b|status|state>  the 3.5 mm jack's codec in every device tree of the board (reboot to apply): Radxa
@@ -33,11 +48,63 @@
 #                              packages' tree describes the AC101B only: on an AC101 board the jack has no sound card.
 #                              ac101 gives every tree the AC101 instead (each tree as it was kept, for ac101b to put
 #                              back); a7a-codec.service then keeps it so after a kernel update and sets the playback path
+# fan <5v|12v|status>          the fan's wiring in every device tree (reboot to apply): 5v = a fan on the board's fan
+#                              plug (the packages' setting); 12v = a 4-pin 12 V fan on a booster with its PWM wire on
+#                              the plug's - pin (the levels run backwards, 25 kHz); a7a-fan.service keeps 12v after a
+#                              kernel update. Curve: 45/55/65/75 C -> 40/60/80/100 % (each off 10 C lower), the hottest of A55, A76, GPU
+# nsi <600|800|1068 [--force]|boot 600|800|status>  the chip's main interconnect (NSI): now, until the next restart
+#                              (600 the vendor's; 1068 hung the board: --force), or `boot 800`: from every start, in
+#                              every device tree (the kernel sets it before USB and WiFi start; reboot to apply);
+#                              a7a-nsi.service keeps it after a kernel update. status also shows the memory bus
+# mbus <400|480|600|712|1068 [--force]|status>  the memory bus (MBUS) now, until the next restart: 600 the vendor's,
+#                              400/480 slower; 712 held 5 min and gave nothing, 1068 hung the board (--force)
 # usb-stick <on|off>           electrically toggle the USB drive (it shares a hub with WiFi
 #                              + the 2.4GHz HID dongle; busy stick = 38ms avg WiFi ping)
 set -e
 DMC=/sys/class/devfreq/a020000.dmcfreq
 NPU=/sys/class/devfreq/3600000.npu
+# Linux 7.x (the mainline kernels of a7a-linux-7.3) runs the same chip with other drivers: no memory devfreq (the memory
+# runs at the clock the boot firmware trains at power-on: ram-boot), no NPU devfreq (vipcore runs the clock its npu_mhz
+# parameter names, set when the module loads: 492, 852 and 1008 are real rates there), no DSU modules (the L3 stays at
+# its 780 MHz), and the GPU's top clock comes from pvrsrvkm's gpu_mhz parameter, with frequency scaling below it and the
+# voltages of the device tree's table (not from a boot entry's clk_rate and rail floor). Clock and regulator names
+# differ (cpu-dsu, vdd-gpu). The two parameters are kept in /etc/modprobe.d: the 6.6 kernel's pvrsrvkm does not have
+# gpu_mhz and ignores it with a line in the kernel log (unknown module parameters are not an error); its NPU is not a
+# module.
+MAINLINE=
+case "$(uname -r)" in [7-9].*|[1-9][0-9].*) MAINLINE=1 ;; esac
+GPU_DF=/sys/class/devfreq/1800000.gpu
+GPU_PARAM=/sys/module/pvrsrvkm/parameters/gpu_mhz
+NPU_PARAM=/sys/module/vipcore/parameters/npu_mhz
+GPU_MODCONF=/etc/modprobe.d/a7a-gpu.conf
+NPU_MODCONF=/etc/modprobe.d/a7a-npu.conf
+NPU_STEPS="492 852 1008"
+CLKS=/sys/kernel/debug/clk/clk_summary
+clk_mhz() {   # <clock name>... -> the first one's rate in MHz from the clock tree (root), nothing when none is there
+  sudo awk -v names=" $* " 'index(names, " " $1 " ") && $5 ~ /^[0-9]+$/ { print int($5 / 1000000 + 0.5); exit }' "$CLKS" 2> /dev/null || true
+}
+gpu_rail_mv() {   # the GPU rail now in mV, from what a user may read (6.6: axp8191-dcdc4, 7.x: exactly vdd-gpu); nothing when none
+  local r n want='*dcdc4'
+  [ -z "$MAINLINE" ] || want=vdd-gpu
+  for r in /sys/class/regulator/regulator.*; do
+    n=$(cat "$r/name" 2> /dev/null || true)
+    # shellcheck disable=SC2254
+    case "$n" in $want) echo $(( $(cat "$r/microvolts" 2> /dev/null || echo 0) / 1000 )); return 0 ;; esac
+  done
+}
+modconf_others() {   # <module> <param> <our file>: check's warning when another modprobe.d file sets the parameter too
+  # (modprobe applies every file's options lines in name order, the last value wins: a7a-clock and the panel read
+  # only their own file)
+  local f
+  for f in /etc/modprobe.d/*.conf /run/modprobe.d/*.conf /usr/lib/modprobe.d/*.conf; do
+    [ -f "$f" ] && [ "$f" != "$3" ] || continue
+    [ -z "$(modconf_value "$f" "$1" "$2")" ] || note "$f sets $1 $2 too: modprobe takes the last one by name, a7a-clock reads only $3"
+  done
+  return 0
+}
+modconf_value() {   # <file> <module> <param>: the value an options line of that file gives, nothing when none
+  awk -v m="$2" -v p="$3" '$1 == "options" && $2 == m { for (i = 3; i <= NF; i++) if (index($i, p "=") == 1) v = substr($i, length(p) + 2) } END { if (v != "") print v }' "$1" 2> /dev/null || true
+}
 EXT=/boot/extlinux/extlinux.conf
 GPU_NODE=/soc@3000000/gpu@1800000
 DC_NODE=/soc@3000000/twi@7083000/pmu@36/regulators@0/dcdc4
@@ -84,35 +151,97 @@ dsu_fits() {  # <file>: says why not, and fails, when the module cannot load und
   vm=$(modinfo -F vermagic "$1" 2>/dev/null | awk '{print $1}' || true)
   [ "$vm" = "$(uname -r)" ] || { echo "$1 is built for kernel '${vm:-?}', this one is $(uname -r): it cannot load (tools/build-dsu-modules.sh makes the one for this kernel)"; return 1; }
 }
+# the DSU past the tested limit (2026-12-05): 1560 MHz @ 1300 mV held 30 minutes of 7-Zip on all cores with the CPU at
+# Balanced's caps; with both clusters at their tops and the GPU loaded, a program crashed at 248 s
+DSU_PAST=1560; DSU_PAST_UV=1300000
 DSU_OC_KO=$(dsu_ko dsu_oc)
 DSU_DYN_KO=$(dsu_ko dsu_dyn)
 OC_HZ=1352000000
 OC_UV=1000000
 POL0=/sys/devices/system/cpu/cpufreq/policy0
 POL6=/sys/devices/system/cpu/cpufreq/policy6
+# Balanced (KDE's power slider, the image's default, and the balanced preset): the clocks follow the load, but not up
+# to the oc tree's top steps, which need the most voltage (A55 2184 @ 1300 mV against 2080 @ 1150; A76 2600 @ 1360
+# against 2392 @ 1300). Performance and the oc presets go to the top. The owner, 2026-12-01: the image starts lower, the
+# top is a choice in the OS. A table whose top is lower (the standard tree) is not affected: caps_for takes the lower.
+BAL_L=2080000
+BAL_B=2392000
+# Power Save (the slider's left end, and the eco preset)
+PS_L=1196000
+PS_B=1512000
+PS_RAM=854400000      # memory under Power Save and eco (the controller's 854 MHz step)
+# Performance: the A76 up to the table's top (2600 on the oc tree), the A55 up to 2080, not its 2184 top. Measured on
+# the board 2026-12-05 with 7-Zip on all 8 cores and a GPU benchmark at once: A76 2600 + A55 2184 crashed a program
+# within minutes (a SIGABRT at 4 min; on 7.3 the same pair failed at 12 and 18.7 min), A76 2600 + A55 2080 ran 30
+# minutes clean. Each cluster alone passes at its top; the presets oc and dynoc still take the full tables.
+# The A76 up to 2496, not its 2600 top (2026-12-06): with llama.cpp reading a prompt on all 8 cores (the Assistant's
+# model; harder vector maths than 7-Zip), 2600 crashed other programs (python3 SIGABRT, "stack smashing detected": 18 of
+# 150 start-ups, 8 of 150 with the A55 at 1794) and the model server itself; 2496 and 2392: 0 of 250 and 0 of 150.
+PERF_L=2080000
+PERF_B=2496000
 STICK=/sys/bus/usb/devices/1-1.2/authorized
 
 # validated undervolt floors (+small margin) from the 2026-08-12 hunt; 1008@800 = daily. The pairs are 400-1008 @ 800,
 # 1200 @ 920, 1300 @ 1040, 1400 @ 1150; a clock between two of them gets the voltage of the next pair up. (Any clock
 # that was not in the list used to get 800 mV: `gpu 1250` made 1250 MHz @ 800 mV the default boot entry, and 1200 MHz
 # at 800 mV is known not to hold.)
-default_mv() { if [ "$1" -le 1008 ]; then echo 800; elif [ "$1" -le 1200 ]; then echo 920; elif [ "$1" -le 1300 ]; then echo 1040; else echo 1150; fi; }
+# the real CPU clock of a cpufreq policy, in kHz: cpuinfo_cur_freq is the PLL's rate (clk_get_rate), scaling_cur_freq
+# only the operating point cpufreq asked for. They differed on every image before 2026-11-30: Allwinner's PLL limit ran
+# a "3000 MHz" A76 at 2236 MHz. Root only; 0 when it cannot be read.
+cpu_real() { sudo cat "$1/cpuinfo_cur_freq" 2>/dev/null || echo 0; }
+# "asked real asked-again" in kHz for a cpufreq policy: what cpufreq asked for and what the PLL makes, read in one sudo
+# run and again until the two agree within a 26 MHz step or the ask holds still (up to 8 reads): schedutil changes the
+# clock every few ms, and two reads tens of ms apart made a FAIL out of a clock change between them (review
+# 2026-11-30). "0 0 0" when the real clock cannot be read.
+cpu_pair() {
+  sudo sh -c 'i=0; while :; do a=$(cat "$1/scaling_cur_freq") && r=$(cat "$1/cpuinfo_cur_freq") && b=$(cat "$1/scaling_cur_freq") || exit 1
+    d=$((a - r)); i=$((i + 1)); { [ "${d#-}" -le 26000 ] || { [ "$a" = "$b" ] && [ "$i" -ge 3 ]; } || [ "$i" -ge 8 ]; } && break; sleep 0.05; done
+    echo "$a $r $b"' sh "$1" 2>/dev/null || echo "0 0 0"
+}
+# what an NPU step really runs (MHz), from the vendor-table name devfreq gives it (measured 2026-11-27)
+npu_real() { case "$1" in 1008) echo 1008 ;; 852) echo "about 504" ;; 492) echo "about 126" ;; *) echo "?" ;; esac; }
+
+# the GPU rail per clock (2026-12-06, Vice City with NSI 800: 1104 and 1152 held at 920 mV, 1200 at 960 where 920 had not)
+default_mv() { if [ "$1" -le 1008 ]; then echo 800; elif [ "$1" -le 1152 ]; then echo 920; elif [ "$1" -le 1200 ]; then echo 960; elif [ "$1" -le 1300 ]; then echo 1040; else echo 1150; fi; }
 
 status() {
   echo "=== a7a-clock status ==="
   echo "-- Power profile (KDE's slider): $(power_now | sed 's/^$/unknown (tuned not running?)/')"
   echo "-- CPU:"
   for p in /sys/devices/system/cpu/cpufreq/policy*; do
-    echo "  $(basename $p): $(($(cat $p/scaling_cur_freq)/1000)) MHz  gov=$(cat $p/scaling_governor)  max=$(($(cat $p/scaling_max_freq)/1000)) MHz"
+    local real asked pair
+    pair=$(cpu_pair "$p"); real=$(( $(echo "$pair" | cut -d' ' -f2) / 1000 )); asked=$(( $(echo "$pair" | cut -d' ' -f1) / 1000 ))
+    [ "$real" -gt 0 ] || asked=$(( $(cat $p/scaling_cur_freq) / 1000 ))
+    if [ "$real" -gt 0 ] && [ "$real" -ne "$asked" ] && [ "$(echo "$pair" | cut -d' ' -f1)" != "$(echo "$pair" | cut -d' ' -f3)" ]; then real="$real MHz real (cpufreq $asked: the clock was changing while it was read)"
+    elif [ "$real" -gt 0 ] && [ "$real" -ne "$asked" ] && [ $((real - asked)) -le 26 ] && [ $((asked - real)) -le 26 ]; then real="$real MHz (real, from the PLL; cpufreq says $asked)"
+    elif [ "$real" -gt 0 ] && [ "$real" -ne "$asked" ]; then real="$real MHz real (cpufreq says $asked: the PLL does not make what the table asks)"
+    elif [ "$real" -gt 0 ]; then real="$real MHz (real, from the PLL)"; else real="$asked MHz (cpufreq; the real clock needs sudo)"; fi
+    echo "  $(basename $p): $real  gov=$(cat $p/scaling_governor)  max=$(($(cat $p/scaling_max_freq)/1000)) MHz"
   done
   echo "-- GPU:"
+  if [ -n "$MAINLINE" ]; then
+    local v
+    echo "  $(gpu_line_mainline)"
+    v=$(gpu_rail_mv); [ ! -d "$GPU_DF" ] || echo "  rail: ${v:-?} mV (vdd-gpu; the device tree's table sets it per step)"
+    echo "-- RAM: $(ram_line_mainline)"
+    echo "-- NPU: $(npu_line_mainline)"
+    v=$(clk_mhz cpu-dsu cpu_dsu)
+    echo "-- DSU/L3: ${v:-?} MHz  (stock: Linux $(uname -r | cut -d. -f1-2) has no DSU module)"
+  else
   echo "  boot entry: $(grep '^default' $EXT | cut -d' ' -f2)  (running: $(sudo grep -E '^ +gpu0 ' /sys/kernel/debug/clk/clk_summary 2>/dev/null | awk '{print int($5/1000000) " MHz"}' | head -1))"
   sudo grep -A1 'axp8191-dcdc4' /sys/kernel/debug/regulator/regulator_summary | head -1 | awk '{print "  rail: " $6}'
   echo "-- RAM (DMC): $(($(cat $DMC/cur_freq)/1000000)) MHz  (available: $(awk '{for(i=1;i<=NF;i++) printf "%s%d", (i>1?" ":""), $i/1000000}' $DMC/available_frequencies))"
-  echo "-- NPU: $(($(devfreq_now $NPU)/1000000)) MHz  (available: $(awk '{for(i=1;i<=NF;i++) printf "%s%d", (i>1?" ":""), $i/1000000}' $NPU/available_frequencies))"
+  local npu_step
+  npu_step=$(($(devfreq_now $NPU)/1000000))
+  echo "-- NPU: step $npu_step (runs $(npu_real "$npu_step") MHz)  (steps: $(awk '{for(i=1;i<=NF;i++) printf "%s%d", (i>1?" ":""), $i/1000000}' $NPU/available_frequencies))"
   local dsumod
   dsumod=$(dsu_modules)
   echo "-- DSU/L3: $(sudo grep -m1 ' cpu_dsu ' /sys/kernel/debug/clk/clk_summary | awk '{print $5/1000000" MHz"}')  (module: ${dsumod:-none -> stock 780})"
+  fi
+  echo "-- CPU extreme steps: $(xtreme_line)"
+  echo "-- Memory at power-on: $(ram_boot status | sed 's/^memory at power-on: //')"
+  echo "-- Interconnect: $(bus_line)"
+  echo "-- Fan: $(fan_line)"
   echo "-- USB stick: $( [ "$(cat $STICK 2>/dev/null)" = 1 ] && echo on || echo off )"
   echo "-- WiFi: $(nmcli -t -f DEVICE,STATE,CONNECTION dev status 2>/dev/null | grep '^wlan' | head -1 | cut -d: -f2-3 | tr ':' ' ')  band: $(wifi_band_status)"
   echo "-- Temps:"
@@ -153,6 +282,85 @@ devfreq_now() {
   case "$1" in "$NPU") cat "$1/target_freq" 2>/dev/null || cat "$1/cur_freq" ;; *) cat "$1/cur_freq" ;; esac
 }
 
+# Linux 7.x (MAINLINE): what the running kernel and its device tree offer, read as a user may read them
+GPU_OPP_DIR=/proc/device-tree/opp-table-gpu
+gpu_opps() {   # the GPU's operating points in the running device tree: "<MHz> <mV>" per line, by clock
+  local o hz uv
+  for o in "$GPU_OPP_DIR"/opp-*; do
+    [ -r "$o/opp-hz" ] || continue
+    hz=$(od -An -tu4 --endian=big "$o/opp-hz" | awk '{ print (NF == 2 ? $1 * 4294967296 + $2 : $1) }')
+    uv=$(od -An -tu4 --endian=big "$o/opp-microvolt" 2> /dev/null | awk '{ print $1 }')
+    echo "$((hz / 1000000)) $(( ${uv:-0} / 1000 ))"
+  done | sort -n
+}
+gpu_asked() {   # the gpu_mhz the next load of pvrsrvkm gets: the modprobe.d file's, else the running driver's (its default)
+  local v; v=$(modconf_value "$GPU_MODCONF" pvrsrvkm gpu_mhz)
+  [ -n "$v" ] || v=$(cat "$GPU_PARAM" 2> /dev/null || true)
+  echo "$v"
+}
+gpu_line_mainline() {
+  local cur gov top steps param real asked
+  [ -d "$GPU_DF" ] || { echo "the GPU driver (pvrsrvkm) is not loaded: no clock to read"; return 0; }
+  cur=$(( $(cat "$GPU_DF/cur_freq" 2> /dev/null || echo 0) / 1000000 ))
+  gov=$(cat "$GPU_DF/governor" 2> /dev/null || echo "?")
+  steps=$(awk '{for(i=1;i<=NF;i++) printf "%s%d", (i>1?" ":""), $i/1000000}' "$GPU_DF/available_frequencies" 2> /dev/null || true)
+  top=${steps##* }
+  param=$(cat "$GPU_PARAM" 2> /dev/null || echo "?"); asked=$(gpu_asked)
+  real=$(clk_mhz gpu0)
+  echo -n "$cur MHz${real:+ (real $real)}, governor $gov, steps $steps (the top from pvrsrvkm gpu_mhz=$param; heat steps it down)"
+  if [ -n "$asked" ] && [ "$asked" != "$param" ]; then echo "; from the next 7.x start: $asked MHz"; else echo; fi
+}
+ram_line_mainline() {
+  local r; r=$(clk_mhz pll-ddr)
+  echo "${r:-?} MHz, trained by the boot firmware at power-on (Linux $(uname -r | cut -d. -f1-2) has no memory clock control: 'a7a-clock ram-boot' sets the power-on clock)"
+}
+npu_asked() {   # the npu_mhz the next load of vipcore gets
+  local v; v=$(modconf_value "$NPU_MODCONF" vipcore npu_mhz)
+  [ -n "$v" ] || v=$(cat "$NPU_PARAM" 2> /dev/null || true)
+  echo "$v"
+}
+npu_line_mainline() {
+  local param real asked
+  [ -r "$NPU_PARAM" ] || { echo "the NPU driver (vipcore) is not loaded$( [ -n "$(npu_asked)" ] && echo "; it starts at $(npu_asked) MHz")"; return 0; }
+  param=$(cat "$NPU_PARAM"); real=$(clk_mhz npu); asked=$(npu_asked)
+  echo -n "${real:-$param} MHz$( [ -n "$real" ] && echo " (real)") from vipcore npu_mhz=$param (steps: $NPU_STEPS, each a real clock)"
+  if [ "$asked" != "$param" ]; then echo "; from the next 7.x start: $asked MHz"; else echo; fi
+}
+modconf_put() {   # <file> <module> <param> <value> <why>: that options line in a modprobe.d file of its own, synced.
+  # The file is a7a-clock's alone and written whole (a line of your own goes in another file). The copy is read back
+  # before it replaces the file: a temporary copy that took no bytes (a full /tmp) must not become an empty choice.
+  local t
+  t=$(mktemp) || return 1
+  { printf '# %s\n# Written by a7a-clock, whole: put options of your own in another file. Read when the module loads: the next start.\noptions %s %s=%s\n' "$5" "$2" "$3" "$4" > "$t"; } 2> /dev/null \
+    && [ "$(modconf_value "$t" "$2" "$3")" = "$4" ] \
+    && sudo mkdir -p "${1%/*}" && sudo install -m 644 "$t" "$1.a7a-new" && sudo sync "$1.a7a-new" \
+    && [ "$(modconf_value "$1.a7a-new" "$2" "$3")" = "$4" ] && sudo mv -f "$1.a7a-new" "$1" \
+    || { rm -f "$t"; sudo rm -f "$1.a7a-new"; return 1; }
+  rm -f "$t"; sudo sync
+}
+gpu_set_mainline() {   # $1=MHz [$2=mV]: the GPU's top clock from the next start (pvrsrvkm gpu_mhz)
+  local clk="$1" mv="${2:-}" opps tmv
+  [[ "$clk" =~ ^[0-9]{1,5}$ ]] && [[ "$mv" =~ ^[0-9]{0,5}$ ]] || { echo "usage: a7a-clock gpu <MHz>   (Linux 7.x: one of the device tree's operating points: $(gpu_opps | awk '{printf "%s ", $1}'))"; exit 1; }
+  clk=$((10#$clk)); [ -z "$mv" ] || mv=$((10#$mv))     # numbers, whatever the leading zeros
+  opps=$(gpu_opps)
+  [ -n "$opps" ] || { echo "the running device tree has no GPU operating points ($GPU_OPP_DIR): nothing set"; exit 1; }
+  tmv=$(echo "$opps" | awk -v c="$clk" '$1 == c { print $2 }')
+  [ -n "$tmv" ] || { echo "GPU clock $clk MHz is not one of the device tree's operating points on Linux 7.x: $(echo "$opps" | awk '{printf "%s ", $1}')"; exit 1; }
+  if [ -n "$mv" ] && [ "$mv" != "$tmv" ]; then
+    echo "GPU not set: on Linux 7.x the rail follows the device tree's table, $clk MHz at $tmv mV (a voltage of its own needs a device tree with another table)"; exit 1
+  fi
+  modconf_put "$GPU_MODCONF" pvrsrvkm gpu_mhz "$clk" "The GPU's top clock on Linux 7.x (a7a-clock gpu). The 6.6 kernel's pvrsrvkm has no such parameter and ignores it." \
+    || { echo "$GPU_MODCONF could not be written: nothing set"; exit 1; }
+  echo "GPU -> $clk MHz @ $tmv mV from the next start of a 7.x kernel (pvrsrvkm gpu_mhz in $GPU_MODCONF; below it the GPU steps down with heat; the vendor's 6.6 kernel keeps its boot entry's clock)."
+  if [ "$clk" -gt 1152 ]; then echo "  Above 1152 MHz, the clock that ran games best on this board (1200 held at 960 mV on 6.6, 2026-12-06): 'a7a-clock gpu 1152' goes back."; fi
+}
+npu_set_mainline() {   # $1=MHz: the NPU clock from the next start (vipcore npu_mhz)
+  case " $NPU_STEPS " in *" ${1:-x} "*) ;; *) echo "usage: a7a-clock npu <MHz>   (Linux 7.x: $NPU_STEPS, each a real clock; 1008 = the qualified top)"; exit 1 ;; esac
+  modconf_put "$NPU_MODCONF" vipcore npu_mhz "$1" "The NPU's clock on Linux 7.x (a7a-clock npu); the 6.6 kernel's NPU is not a module." \
+    || { echo "$NPU_MODCONF could not be written: nothing set"; exit 1; }
+  echo "NPU -> $1 MHz from the next start of a 7.x kernel (vipcore npu_mhz in $NPU_MODCONF)."
+}
+
 gpu_set() {   # $1=MHz  $2=mV(optional)
   local clk="$1" mv="${2:-}"
   # `a7a-clock gpu abc` used to write clk_rate 0 into a new device tree and make it the default entry. The vendor
@@ -186,6 +394,8 @@ gpu_set() {   # $1=MHz  $2=mV(optional)
   sudo chattr +i "$EXT"
   sync
   echo "GPU -> $clk MHz @ $mv mV (boot entry $label). REBOOT to apply."
+  if [ "$clk" -gt 1200 ]; then echo "  Past the tested limit: on this board 1296 froze Vice City and 1300 did not hold in games; 1200 held at 960 mV. 'a7a-clock gpu 1152' goes back to the tested default."
+  elif [ "$clk" = 1200 ] && [ "$mv" -lt 960 ]; then echo "  Below the tested voltage: 1200 MHz at 920 mV did not hold in games; at 960 mV it held (2026-12-06)."; fi
   echo "  (undervolt tip: if it artifacts, a7a-clock gpu $clk $((mv+40)) gives it more; lower mV = less power/heat)"
 }
 
@@ -205,10 +415,21 @@ dsu_modules() {
 
 # "RAM full": the top clock the boot firmware of this card offers (2136 MHz on the overclocked image, 2040 on the
 # standard one), not a number of one of them
-RAM_FULL=$(tr ' ' '\n' < "$DMC/available_frequencies" 2>/dev/null | sort -n | tail -1); RAM_FULL=${RAM_FULL:-2136000000}
+RAM_FULL=$(tr ' ' '\n' 2>/dev/null < "$DMC/available_frequencies" | sort -n | tail -1); RAM_FULL=${RAM_FULL:-2136000000}
+# the highest operating point of a policy at or under a rate (kHz): cpufreq reads a cap back as that point (on the
+# board 2026-12-01: 1512000 written, 1508000 read; 2400000 -> 2392000), so a profile's caps are named that way
+opp_at_most() { local r; r=$(tr ' ' '\n' < "$1/scaling_available_frequencies" 2>/dev/null | awk -v m="$2" 'NF && $1 <= m' | sort -n | tail -1); echo "${r:-$2}"; }
+caps_for() { # balanced | power-saver: that profile's caps on this tree, "<littles_khz> <bigs_khz>" (never above a top)
+  case "$1" in
+    balanced)    echo "$(opp_at_most "$POL0" "$BAL_L") $(opp_at_most "$POL6" "$BAL_B")" ;;
+    power-saver) echo "$(opp_at_most "$POL0" "$PS_L") $(opp_at_most "$POL6" "$PS_B")" ;;
+  esac
+}
 set_caps() { # littles_khz bigs_khz ram_hz
   echo "$1" | sudo tee "$POL0/scaling_max_freq" > /dev/null
   echo "$2" | sudo tee "$POL6/scaling_max_freq" > /dev/null
+  # Linux 7.x has no memory devfreq: the memory runs at the boot firmware's clock and there is no cap to set
+  [ -n "$MAINLINE" ] && return 0
   echo performance | sudo tee "$DMC/governor" > /dev/null
   echo "$3" | sudo tee "$DMC/max_freq" > /dev/null
 }
@@ -216,26 +437,42 @@ set_caps() { # littles_khz bigs_khz ram_hz
 cpumax_set() {   # littleMHz bigMHz (or "max")
   local want0="$1" want6="$2" hz0 hz6
   { [[ "$want0" =~ ^([0-9]{1,5}|max)$ ]] && [[ "$want6" =~ ^([0-9]{1,5}|max)$ ]]; } || { echo "usage: a7a-clock cpumax <littleMHz|max> <bigMHz|max>"; exit 1; }
-  if [ "$want0" = max ]; then hz0=$(cat "$POL0/cpuinfo_max_freq"); else hz0=$((10#$want0*1000)); fi
-  if [ "$want6" = max ]; then hz6=3000000; [ "$(cat "$POL6/cpuinfo_max_freq")" -lt "$hz6" ] && hz6=$(cat "$POL6/cpuinfo_max_freq"); else hz6=$((10#$want6*1000)); fi
-  grep -qw "$hz0" "$POL0/scaling_available_frequencies" || { echo "little: $want0 MHz is not an OPP: $(awk '{for(i=1;i<=NF;i++) printf "%d ", $i/1000}' "$POL0/scaling_available_frequencies")"; exit 1; }
-  grep -qw "$hz6" "$POL6/scaling_available_frequencies" || { echo "big: $want6 MHz is not an OPP: $(awk '{for(i=1;i<=NF;i++) printf "%d ", $i/1000}' "$POL6/scaling_available_frequencies")"; exit 1; }
+  # max: the tested tops, also with the extreme steps on (those only when named: together they never ran)
+  if [ "$want0" = max ]; then hz0=$(cpu_tested_top "$POL0"); else hz0=$((10#$want0*1000)); fi
+  if [ "$want6" = max ]; then hz6=$(cpu_tested_top "$POL6"); else hz6=$((10#$want6*1000)); fi
+  # the extreme steps count while they are on (cpu-extreme): cpufreq lists them apart, as boost frequencies
+  cpu_steps "$POL0" | grep -qw "$hz0" || { echo "little: $want0 MHz is not an OPP: $(cpu_steps "$POL0" | awk '{for(i=1;i<=NF;i++) printf "%d ", $i/1000}')"; exit 1; }
+  cpu_steps "$POL6" | grep -qw "$hz6" || { echo "big: $want6 MHz is not an OPP: $(cpu_steps "$POL6" | awk '{for(i=1;i<=NF;i++) printf "%d ", $i/1000}')"; exit 1; }
   echo "$hz0" | sudo tee "$POL0/scaling_max_freq" > /dev/null
   echo "$hz6" | sudo tee "$POL6/scaling_max_freq" > /dev/null
   echo "CPU caps -> little $((hz0/1000)) MHz, big $((hz6/1000)) MHz (governor $(cat "$POL6/scaling_governor"))"
 }
 
-dsu_set() {      # stock | dyn | <MHz>
+kver() { uname -r | cut -d. -f1-2; }
+dsu_set() {      # stock | dyn | dynoc | <MHz> [--force]
+  if [ -n "$MAINLINE" ]; then
+    case "${1:-}" in
+      stock) local v; v=$(clk_mhz cpu-dsu cpu_dsu); echo "DSU/L3: stock, ${v:-780} MHz (Linux $(kver) has no DSU module: the L3 always runs so)" ;;
+      *) echo "DSU/L3 not touched: Linux $(kver) has no DSU module (dsu_dyn and dsu_oc are built for the vendor's 6.6 kernel): the L3 stays at its stock 780 MHz"; exit 1 ;;
+    esac
+    return 0
+  fi
   case "$1" in
   stock) unload_dsu; echo "DSU/L3 -> stock (780 MHz)" ;;
   dyn)   dsu_fits "$DSU_DYN_KO"; unload_dsu; sudo insmod "$DSU_DYN_KO"; echo "DSU/L3 -> dynamic to the bin max" ;;
   dynoc) dsu_fits "$DSU_DYN_KO"; unload_dsu; sudo insmod "$DSU_DYN_KO" oc_hz=$OC_HZ oc_uv=$OC_UV; echo "DSU/L3 -> dynamic incl. the $((OC_HZ/1000000)) MHz rung" ;;
-  ''|*[!0-9]*) echo "usage: a7a-clock dsu stock|dyn|dynoc|<MHz>  (1352 = validated over-bin rung)"; exit 1 ;;
+  ''|*[!0-9]*) echo "usage: a7a-clock dsu stock|dyn|dynoc|<MHz>  (1352 = validated over-bin rung; $DSU_PAST --force)"; exit 1 ;;
   *)     # the module hands the number to clk_set_rate at the 1.0 V floor: `dsu 0` and `dsu 99999` were taken as they came
          [[ "$1" =~ ^[0-9]{1,5}$ ]] || { echo "usage: a7a-clock dsu stock|dyn|dynoc|<MHz>"; exit 1; }
-         local n=$((10#$1))
-         { [ "$n" -ge 780 ] && [ "$n" -le $((OC_HZ/1000000)) ]; } || { echo "DSU clock $n MHz: from 780 (stock) to $((OC_HZ/1000000)) (the validated over-bin rung)"; exit 1; }
-         dsu_fits "$DSU_OC_KO"; unload_dsu; sudo insmod "$DSU_OC_KO" freq=$((n*1000000)) uv=$OC_UV; echo "DSU/L3 -> forced $n MHz @ $((OC_UV/1000)) mV" ;;
+         local n=$((10#$1)) uv=$OC_UV
+         if [ "$n" = "$DSU_PAST" ]; then
+           [ "${2:-}" = --force ] || { echo "DSU/L3 not touched: $DSU_PAST MHz is past the tested limit: at $((DSU_PAST_UV/1000)) mV it held 30 minutes with the CPU at Balanced's caps, but with both clusters at their tops and the GPU loaded a program crashed at 248 s (2026-12-05). 'a7a-clock dsu $DSU_PAST --force' sets it anyway."; exit 1; }
+           uv=$DSU_PAST_UV
+         else
+           { [ "$n" -ge 780 ] && [ "$n" -le $((OC_HZ/1000000)) ]; } || { echo "DSU clock $n MHz: from 780 (stock) to $((OC_HZ/1000000)) (the validated over-bin rung), or $DSU_PAST past the tested limit (--force)"; exit 1; }
+         fi
+         dsu_fits "$DSU_OC_KO"; unload_dsu; sudo insmod "$DSU_OC_KO" freq=$((n*1000000)) uv=$uv
+         echo "DSU/L3 -> forced $n MHz @ $((uv/1000)) mV$( [ "$n" = "$DSU_PAST" ] && echo ": past the tested limit, until the next restart or profile")" ;;
   esac
   sleep 1; sudo grep -m1 ' cpu_dsu ' /sys/kernel/debug/clk/clk_summary 2>/dev/null | awk '{print "  cpu_dsu now: " $5/1000000 " MHz"}'
 }
@@ -298,24 +535,430 @@ wifi_set() {     # 2.4 | 5 | both
   [ "$failed" = 0 ]
 }
 
+# NSI, the chip's main interconnect (between the CPU clusters, the GPU, the NPU, the display and the memory), and MBUS,
+# the memory bus into the DRAM controller: CCU registers 0x02002580 and 0x02002588 (source [26:24], divider [4:0],
+# update key bit 27, gate bit 31). Measured on the board 2026-12-05: the vendor's kernel runs both from PLL_PERI0's
+# 600 MHz tap. NSI on its 800 MHz tap (always running: an ungated divider of the same PLL) made the GPU about 7 % faster
+# (glmark2 1250 -> 1337) and the NPU about 6 % (ResNet-50 7.57 -> 7.15 ms), left the CPU's memory speed as it was, and
+# ran 30 minutes of CPU + GPU load clean; NSI 1068 (the memory PLL / 2) hung the board within seconds. MBUS at 480
+# instead of 600 changed nothing measurable; 712 (the memory PLL / 3) held 5 minutes of full load and changed nothing
+# either; 1068 (/ 2) hung the board the moment it was switched (2026-12-06).
+# By hand (`nsi <MHz>`, `mbus <MHz>`), until the next restart: one register write per step through /dev/mem, as the
+# vendor's clock driver writes it; a change of source goes through a slow divider (/4) first, so no step runs faster
+# than the faster of the rate before and the target; refused unless PLL_PERI0 (0x020020A0) still makes the taps this
+# tool knows, and the memory PLL (0x02002020) its 2136 MHz for a target taken from it (the way back to the 600 tap
+# always works). The settings past the tested limit (NSI 1068, MBUS 712 and 1068) need --force, and so does any NSI
+# change while the board runs: it dropped the WiFi twice (below). The memory clock's own steps (ram 854, Power Save)
+# leave NSI, MBUS and the memory PLL as they are (measured 2026-12-06). a7a-nsi-stock (a systemd-shutdown hook, run after the file systems are
+# unmounted) puts the vendor's NSI and MBUS back right before a restart: the first warm restart with NSI at 800 hung
+# before the boot firmware printed a line. An NSI switch while the board runs drops the WiFi: with WiFi traffic
+# running, a switch to 800 stopped the WiFi chip (aic8800 "cmd timed-out", 2026-12-05); 600 and back to 800 with only
+# an SSH session stopped its data path until a restart, the network still shown as connected (2026-12-06); made by the
+# power profile 25 s into the boot, it stopped the USB controller on every boot ("HC died"): no profile touches either
+# clock. MBUS switched live (480, 400, 600) left the WiFi and USB alone.
+# At every start (`nsi boot 800`): the vendor's NSI driver (built in) sets NSI from its device-tree node at 0.36 s,
+# before USB, WiFi and the display start, from the node's "nsi-p" clock (the parent) and its second clock-frequency.
+# boot 800 gives every tree of the board the 800 tap and 800 MHz (2026-12-06: 10 minutes of CPU + GPU load with SSD
+# reads on USB 3 and WiFi traffic, clean, USB and WiFi up); a7a-nsi.service and the package's file trigger give a tree
+# that a new kernel brings the same, like `fan 12v`. MBUS has no such setting: nothing to gain.
+MEM=/dev/mem
+NSI_HOOK=/usr/lib/systemd/system-shutdown/a7a-nsi-stock
+NSI_NODE=/soc@3000000/nsi-controller@2020000
+NSI_BOOT_CONF=/etc/a7a/nsi-boot
+NSI_TAP600=6; NSI_TAP800=4      # CLK_PLL_PERI0_600M and _800M (the kernel's dt-bindings/clock/sun60iw2-ccu.h)
+bus_reg() {   # read -> "<NSI MHz> <NSI register> <state> <MBUS MHz> <MBUS register> <state>", state known | half |
+              # unknown | pll; nsi|mbus <MHz> -> that bus's MHz after the switch, or exit 3 printing "<register> <why>"
+              # (why = its state, or "target": a setting from the memory PLL, which is not at its 2136 MHz)
+  sudo python3 -I - "$MEM" "$@" <<'PY'
+import mmap, os, signal, struct, sys, time
+mem, args = sys.argv[1], sys.argv[2:]
+m = mmap.mmap(os.open(mem, os.O_RDWR | os.O_SYNC), 4096, offset=0x02002000)
+rd = lambda o: struct.unpack_from("<I", m, o)[0]
+p = rd(0x0A0)                                   # PLL_PERI0: N [15:8] (+1) x 24 MHz, then the taps' dividers
+vco = 24 * (((p >> 8) & 0xFF) + 1)
+t800, t2x, t480 = vco // (((p >> 16) & 7) + 1), vco // (((p >> 20) & 7) + 1), vco // (((p >> 2) & 7) + 1)
+d = rd(0x020)                                   # PLL_DDR: N [15:8] (+1) x 24 MHz / (M [22:20] + 1), its pattern off
+ddr = 0 if rd(0x028) >> 31 else 24 * (((d >> 8) & 0xFF) + 1) // (((d >> 20) & 7) + 1)
+taps_ok = (t800, t2x, t480) == (800, 1200, 480)
+# per bus: the register, its sources (the kernel's parent lists), the bits every state keeps as the vendor's boot
+# leaves them, the settings (MHz -> source, divider), and which source is the memory PLL
+BUS = {"nsi": (0x580, {0: 24, 1: ddr, 2: t800, 3: t2x // 2, 4: t480}, 0xC0000000,
+               {600: (3, 0), 800: (2, 0), 1068: (1, 1)}, 1),
+       "mbus": (0x588, {0: 24, 1: t2x // 2, 2: ddr, 3: t480, 4: t2x // 3}, 0x80000000,
+                {400: (4, 0), 480: (3, 0), 600: (1, 0), 712: (2, 2), 1068: (2, 1)}, 2)}
+def mhz(bus, v):
+    s = BUS[bus][1].get((v >> 24) & 7)
+    return s // ((v & 31) + 1) if s else 0
+def usable(bus):
+    _, _, _, sets, dsrc = BUS[bus]
+    return {k: x for k, x in sets.items() if x[0] != dsrc or ddr == 2136}
+def state(bus):
+    # against every setting of the tool's, the memory PLL's too whatever it runs at: the way back to the 600 tap is
+    # safe anyway; only a target taken from the memory PLL needs it at 2136 (usable)
+    v = rd(BUS[bus][0])
+    sd = ((v >> 24) & 7, v & 31)
+    sets = BUS[bus][3]
+    if not taps_ok:
+        return v, sd, "pll"
+    if v & ~0x08000000 & ~(7 << 24) & ~31 != BUS[bus][2]:    # the update key may read back set
+        return v, sd, "unknown"
+    if sd in sets.values():
+        return v, sd, "known"
+    if sd[1] == 3 and sd[0] in {x[0] for x in sets.values()}:
+        return v, sd, "half"
+    return v, sd, "unknown"
+if args[0] == "read":
+    out = []
+    for bus in ("nsi", "mbus"):
+        v, sd, st = state(bus)
+        out += [str(mhz(bus, v)), "%08x" % v, st]
+    print(" ".join(out))
+    sys.exit(0)
+bus, want = args[0], int(args[1])
+off = BUS[bus][0]
+v, sd, st = state(bus)
+if st not in ("known", "half") or want not in usable(bus):
+    print("%08x" % v, st if st not in ("known", "half") else "target")
+    sys.exit(3)
+target = usable(bus)[want]
+for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):   # up to three writes: not cut short in the middle
+    signal.signal(sig, signal.SIG_IGN)
+def put(src, div):
+    v = rd(off)
+    struct.pack_into("<I", m, off, (v & ~(7 << 24) & ~31) | (src << 24) | div | 0x08000000)
+    time.sleep(0.01)
+cur = sd
+if sd[0] != target[0]:
+    put(sd[0], 3)            # /4 on the source it runs from (a switch cut short is already there)
+    put(target[0], 3)        # the other source, still /4
+    cur = (target[0], 3)
+if cur != target:
+    put(*target)             # then the target
+print(mhz(bus, rd(off)))
+PY
+}
+bus_why() {   # <NSI|MBUS> <register> <why>: why the tool leaves that bus as it is, in words
+  case "$3" in
+    pll) echo "PLL_PERI0's taps are not the 800, 600, 480 and 400 MHz this tool knows: it does not switch $1" ;;
+    unknown) echo "the register ($2) is in a state this tool does not change" ;;
+    target) echo "that setting comes from the memory PLL, which does not run at the 2136 MHz this tool knows" ;;
+    *) echo "the register cannot be read (needs root and /dev/mem)" ;;
+  esac
+}
+nsi_chosen() { if [ "$(cat "$NSI_BOOT_CONF" 2> /dev/null)" = 800 ]; then echo 800; else echo 600; fi; }
+# Linux 7.x trees take NSI 800 only when asked for them by name (`nsi boot 800 --7x`, kept in NSI_7X_CONF): a board
+# that chose 800 for 6.6 must not have its 7.3 trees rewritten by a7a-nsi.service without anyone choosing it (review
+# 2026-12-10). On 7.3 (t13) 800 held 10 minutes of 7-Zip and glmark2 and a warm restart (2026-12-10); the speed-ups
+# (GPU +7 %, NPU +6 %) were measured on 6.6.
+NSI_7X_CONF=/etc/a7a/nsi-boot-7x
+nsi_7x_chosen() { [ "$(cat "$NSI_BOOT_CONF" 2> /dev/null)" = 800 ] && [ "$(cat "$NSI_7X_CONF" 2> /dev/null)" = 800 ]; }
+nsi_chosen_here() {   # the choice that applies to the running kernel's trees
+  if [ -n "$MAINLINE" ] && ! nsi_7x_chosen; then echo 600; else nsi_chosen; fi
+}
+nsi_is_7x() { ! fdtget "$1" "$NSI_NODE" compatible > /dev/null 2>&1; }   # <tree>: no vendor NSI node
+# Linux 7.x has no vendor NSI node: its clock driver sets NSI at probe from the CCU node's own assigned clocks (the 7.3
+# patches 9008 and 9026). A tree that names NSI's source there (assigned-clock-parents: t13 on, whose 800 MHz tap is a
+# fixed clock) can carry either setting: the 600 tap at 600 MHz, or the 800 tap at 800 MHz. A 7.3 tree that names no
+# source (t12 and before: its 800 MHz tap could be retuned under NSI) counts as one without an NSI setting.
+NSI_CCU=/soc/clock-controller@2002000
+NSI_ML_ID=276; NSI_ML_TAP600=7; NSI_ML_TAP800=5   # CLK_NSI, CLK_PLL_PERIPH0_600M, _800M (dt-bindings/clock/sun60i-a733-ccu.h)
+nsi_ml_parse() {   # <tree>: fills the caller's ml_i ml_ph ml_rates ml_parents ml_want600 ml_want800; 0, 1 (no NSI
+                   # setting) or 2 (one this tool does not know). Call it as `nsi_ml_parse "$f" || rc=$?` (set -e)
+  local f=$1 clocks k j
+  [ "$(fdtget "$f" "$NSI_CCU" compatible 2> /dev/null)" = allwinner,sun60i-a733-ccu ] || return 1
+  ml_ph=$(fdtget -t u "$f" "$NSI_CCU" phandle 2> /dev/null) || return 1
+  read -r -a clocks <<< "$(fdtget -t u "$f" "$NSI_CCU" assigned-clocks 2> /dev/null)"
+  read -r -a ml_rates <<< "$(fdtget -t u "$f" "$NSI_CCU" assigned-clock-rates 2> /dev/null)"
+  read -r -a ml_parents <<< "$(fdtget -t u "$f" "$NSI_CCU" assigned-clock-parents 2> /dev/null)"
+  ml_i=-1
+  # every assigned clock is the CCU's own <&ccu ID> (two cells), one rate each
+  { [ $(( ${#clocks[@]} % 2 )) = 0 ] && [ "${#ml_rates[@]}" = $(( ${#clocks[@]} / 2 )) ]; } || return 2
+  for ((k = 0; k < ${#clocks[@]}; k += 2)); do
+    [ "${clocks[k]}" = "$ml_ph" ] || return 2
+    [ "${clocks[k+1]}" != "$NSI_ML_ID" ] || ml_i=$((k / 2))
+  done
+  [ "$ml_i" -ge 0 ] || return 1
+  [ "${#ml_parents[@]}" -gt 0 ] || return 1
+  # the parents this tool writes: NSI's entry <&ccu tap>, every other one <0> (no parent: one cell)
+  ml_want600=""; ml_want800=""
+  for ((j = 0; j < ${#ml_rates[@]}; j++)); do
+    if [ "$j" = "$ml_i" ]; then ml_want600="$ml_want600 $ml_ph $NSI_ML_TAP600"; ml_want800="$ml_want800 $ml_ph $NSI_ML_TAP800"
+    else ml_want600="$ml_want600 0"; ml_want800="$ml_want800 0"; fi
+  done
+  ml_want600=${ml_want600# }; ml_want800=${ml_want800# }
+  return 0
+}
+nsi_dt_running() {   # the NSI rate (MHz) the running device tree asks the kernel for, or nothing (no NSI setting)
+  local f=/sys/firmware/devicetree/base$NSI_NODE/clock-frequency b=/sys/firmware/devicetree/base$NSI_CCU
+  if [ -r "$f" ]; then od -An -tu4 --endian=big "$f" | awk 'NF == 2 { print int($2 / 1000000) }' || true; return 0; fi
+  # Linux 7.x: the CCU's assigned NSI rate, in a tree that names NSI's source
+  [ -r "$b/assigned-clock-parents" ] && [ -r "$b/assigned-clocks" ] && [ -r "$b/assigned-clock-rates" ] || return 0
+  awk -v c="$(od -An -tu4 --endian=big "$b/assigned-clocks" | xargs)" -v r="$(od -An -tu4 --endian=big "$b/assigned-clock-rates" | xargs)" -v id="$NSI_ML_ID" \
+    'BEGIN { n = split(c, a, " "); split(r, q, " "); for (k = 2; k <= n; k += 2) if (a[k] == id) { print int(q[k / 2] / 1000000); exit } }' || true
+}
+nsi_tree() {   # <tree> -> 600 | 800 | none (no NSI setting this tool switches) | unknown
+  local f=$1 names cells freq i=0 n
+  if ! fdtget "$f" "$NSI_NODE" compatible > /dev/null 2>&1; then
+    local ml_i ml_ph ml_want600 ml_want800 rc=0
+    local -a ml_rates ml_parents
+    nsi_ml_parse "$f" || rc=$?
+    case "$rc" in 1) echo none; return 0 ;; 2) echo unknown; return 0 ;; esac
+    case "${ml_rates[ml_i]}:${ml_parents[*]}" in
+      "600000000:$ml_want600") echo 600 ;;
+      "800000000:$ml_want800") echo 800 ;;
+      *) echo unknown ;;
+    esac
+    return 0
+  fi
+  read -r -a names <<< "$(fdtget -t s "$f" "$NSI_NODE" clock-names 2> /dev/null)"
+  read -r -a cells <<< "$(fdtget -t u "$f" "$NSI_NODE" clocks 2> /dev/null)"
+  read -r -a freq <<< "$(fdtget -t u "$f" "$NSI_NODE" clock-frequency 2> /dev/null)"
+  for n in "${names[@]}"; do [ "$n" = nsi-p ] && break; i=$((i + 1)); done
+  # every clock of the node is <&ccu ID>: two cells each
+  if [ "$i" -ge "${#names[@]}" ] || [ "${#cells[@]}" != $((2 * ${#names[@]})) ] || [ "${#freq[@]}" != 2 ]; then echo unknown; return 0; fi
+  case "${cells[2 * i + 1]}:${freq[1]}" in
+    "$NSI_TAP600:600000000") echo 600 ;;
+    "$NSI_TAP800:800000000") echo 800 ;;
+    *) echo unknown ;;
+  esac
+}
+nsi_ml_make() {   # <tree> <600|800> <out>: a Linux 7.x tree with NSI's assigned source and rate for that setting
+  local f=$1 out=$3 a b parents ml_i ml_ph ml_want600 ml_want800 rc=0
+  local -a ml_rates ml_parents
+  nsi_ml_parse "$f" || rc=$?
+  [ "$rc" = 0 ] || { echo "  $f: its NSI setting is not one this tool knows"; return 1; }
+  case "${ml_parents[*]}" in "$ml_want600"|"$ml_want800") ;; *) echo "  $f: NSI's source is not one this tool knows"; return 1 ;; esac
+  ml_rates[ml_i]=$(( $2 * 1000000 ))
+  if [ "$2" = 800 ]; then parents=$ml_want800; else parents=$ml_want600; fi
+  # shellcheck disable=SC2086
+  cp "$f" "$out" && fdtput -t u "$out" "$NSI_CCU" assigned-clock-rates "${ml_rates[@]}" \
+    && fdtput -t u "$out" "$NSI_CCU" assigned-clock-parents $parents \
+    && [ "$(nsi_tree "$out")" = "$2" ] \
+    && a=$(dtc -q -I dtb -O dts "$f" 2> /dev/null) && b=$(dtc -q -I dtb -O dts "$out" 2> /dev/null) && [ -n "$a" ] && [ -n "$b" ] \
+    && [ -z "$(diff <(echo "$a") <(echo "$b") | grep '^[<>]' | grep -v '^[<>][[:space:]]*assigned-clock-\(rates\|parents\) = ')" ] \
+    || { echo "  $f: could not be rewritten, or more than NSI would have changed"; return 1; }
+}
+nsi_make() {   # <tree> <600|800> <out>: the tree with the NSI node's parent and rate for that setting, nothing else
+  local f=$1 out=$3 names cells freq i=0 n a b
+  fdtget "$f" "$NSI_NODE" compatible > /dev/null 2>&1 || { nsi_ml_make "$@"; return; }
+  read -r -a names <<< "$(fdtget -t s "$f" "$NSI_NODE" clock-names 2> /dev/null)"
+  read -r -a cells <<< "$(fdtget -t u "$f" "$NSI_NODE" clocks 2> /dev/null)"
+  read -r -a freq <<< "$(fdtget -t u "$f" "$NSI_NODE" clock-frequency 2> /dev/null)"
+  for n in "${names[@]}"; do [ "$n" = nsi-p ] && break; i=$((i + 1)); done
+  if [ "$2" = 800 ]; then cells[2 * i + 1]=$NSI_TAP800; else cells[2 * i + 1]=$NSI_TAP600; fi
+  cp "$f" "$out" && fdtput -t u "$out" "$NSI_NODE" clocks "${cells[@]}" \
+    && fdtput -t u "$out" "$NSI_NODE" clock-frequency "${freq[0]}" $(($2 * 1000000)) \
+    && [ "$(nsi_tree "$out")" = "$2" ] \
+    && a=$(dtc -q -I dtb -O dts "$f" 2> /dev/null) && b=$(dtc -q -I dtb -O dts "$out" 2> /dev/null) && [ -n "$a" ] && [ -n "$b" ] \
+    && [ -z "$(diff <(echo "$a") <(echo "$b") | grep '^[<>]' | grep -v '^[<>][[:space:]]*\(clocks\|clock-frequency\) = ')" ] \
+    || { echo "  $f: could not be rewritten, or more than NSI would have changed"; return 1; }
+}
+nsi_default_tree() {   # the device tree the default boot entry starts with (its fdtdir's, or its fdt line), or nothing
+  local t                # (nothing too when that file is not there: nothing to judge)
+  t=$(awk -v l="$DEF_LABEL" '$1=="label"{cur=$2} cur==l && $1=="fdtdir"{d=$2; sub(/\/$/, "", d); print d "/allwinner/sun60i-a733-cubie-a7a.dtb"; exit}
+                         cur==l && $1=="fdt"{print $2; exit}' "$EXT" 2> /dev/null || true)
+  if [ -n "$t" ] && [ -f "$t" ]; then echo "$t"; fi
+}
+nsi_boot_apply() {   # <600|800> [--partial] [--7x]: every tree of the board, and every tree the codec switch keeps to put
+  # back (as fan_apply), set for NSI at that rate from every start; trees without an NSI setting are left as they are,
+  # and 800 is refused when no tree of the board has one. Linux 7.x trees are a choice of their own: 800 asks for them
+  # by name (--7x); without it they are set to 600, and the 7.x choice kept in NSI_7X_CONF counts only for the service
+  # and the package trigger (--partial), so that a plain `nsi boot 800` never brings back an old 7.x choice (review
+  # 2026-12-10). A 7.x tree this tool does not know is never written: every command skips it and names it (it blocks
+  # neither --7x nor the service). All or nothing, unless --partial. 1 when a tree could not be set.
+  local f m want bad=0 tmp pairs=() k trees nodes=0 with7x=0 held7x=0
+  case " $* " in *" --7x "*) with7x=1 ;; esac
+  if [ "${2:-}" = --partial ] && nsi_7x_chosen; then with7x=1; fi
+  { command -v fdtput && command -v dtc; } > /dev/null || { echo "nsi: fdtput and dtc are needed (package dtc)"; return 1; }
+  trees=$(codec_trees)
+  [ -n "$trees" ] || { echo "nsi: no device tree of the board under /usr/lib/linux-image-*"; return 1; }
+  for f in $trees "$CODEC_KEEP"/*.dtb; do
+    [ -f "$f" ] || continue
+    m=$(nsi_tree "$f"); want=$1
+    if [ "$m" != none ] && nsi_is_7x "$f"; then
+      if [ "$m" = unknown ]; then echo "  $f: NSI's setting is not one this tool knows: left as it is"; continue; fi
+      if [ "$1" = 800 ] && [ "$with7x" = 0 ]; then want=600; held7x=1; fi
+    fi
+    case "$f:$m:$want" in "$CODEC_KEEP"/*|*:none:*|*:600) ;; *) nodes=$((nodes + 1)) ;; esac
+    case "$want:$m" in
+      600:600|800:800|*:none) ;;
+      600:800|800:600)
+        tmp=$(mktemp) || return 1
+        if nsi_make "$f" "$want" "$tmp"; then pairs+=("$tmp" "$f" "$want"); else rm -f "$tmp"; bad=1; fi ;;
+      *) echo "  $f: NSI's node is not one this tool knows (parent or rate)"; bad=1 ;;
+    esac
+  done
+  if [ "$1" = 800 ] && [ "$nodes" = 0 ]; then
+    echo "  no device tree of the board has an NSI setting this tool switches (the vendor's NSI node, or a 7.3 tree from t13 on$( [ "$held7x" = 1 ] && echo ": those only with --7x"))"
+    bad=1
+  fi
+  [ "$held7x" = 0 ] || [ "${2:-}" = --partial ] || echo "  the Linux 7.x trees stay at 600 ('a7a-clock nsi boot 800 --7x' gives them 800 too)"
+  if [ "$bad" = 1 ] && [ "${2:-}" != --partial ]; then
+    echo "  nothing was changed"
+    for ((k = 0; k < ${#pairs[@]}; k += 3)); do rm -f "${pairs[k]}"; done
+    return 1
+  fi
+  for ((k = 0; k < ${#pairs[@]}; k += 3)); do
+    if codec_put "${pairs[k]}" "${pairs[k+1]}"; then echo "  ${pairs[k+1]}: NSI ${pairs[k+2]}"; else echo "  ${pairs[k+1]}: could not be written"; bad=1; fi
+    rm -f "${pairs[k]}"
+  done
+  codec_root sync
+  return $bad
+}
+bus_line() {   # the interconnect now, in one line (status, nsi status, mbus status)
+  local n nr ns b br bs dt chosen out
+  read -r n nr ns b br bs <<< "$(bus_reg read 2> /dev/null || echo "0 - none 0 - none")"
+  dt=$(nsi_dt_running); chosen=$(nsi_chosen_here)
+  case "$ns" in
+    known|half)
+      out="NSI (interconnect) $n MHz"
+      if [ "$ns" = half ]; then out="$out, a switch cut short: 'a7a-clock nsi 600 --force' finishes it"
+      elif [ "$n" = 600 ] && [ "$dt" = 800 ]; then out="$out, by hand until the next restart (this start's device tree set 800)"
+      elif [ "$n" = 600 ]; then out="$out, the vendor's"
+      elif [ "$n" = 800 ] && [ "$dt" = 800 ]; then out="$out, set by the kernel at every start"
+      elif [ "$n" = 800 ]; then out="$out, by hand until the next restart"
+      else out="$out, by hand until the next restart: past the tested limit"; fi ;;
+    *) out="NSI: $(bus_why NSI "$nr" "$ns")" ;;
+  esac
+  if [ -n "$dt" ] && [ "$dt" != "$chosen" ]; then out="$out; every start: $chosen from the next one (REBOOT to apply)"
+  elif [ -z "$dt" ] && [ "$chosen" = 800 ]; then out="$out; every start: 800 chosen, but this kernel's device tree has no NSI setting this tool switches"
+  elif [ -n "$MAINLINE" ] && [ "$(nsi_chosen)" = 800 ] && [ "$chosen" = 600 ]; then out="$out; every start: 800 chosen for the vendor's kernel, 600 on Linux 7.x ('a7a-clock nsi boot 800 --7x' for 7.x too)"; fi
+  case "$bs" in
+    known)
+      out="$out · MBUS (memory bus) $b MHz"
+      case "$b" in 600) out="$out, the vendor's" ;; 400|480) out="$out, by hand until the next restart" ;;
+        *) out="$out, by hand until the next restart: past the tested limit" ;; esac ;;
+    half) out="$out · MBUS (memory bus) $b MHz, a switch cut short: 'a7a-clock mbus 600' finishes it" ;;
+    none) ;;
+    *) out="$out · MBUS: $(bus_why MBUS "$br" "$bs")" ;;
+  esac
+  echo "$out"
+}
+bus_past() {   # <nsi|mbus> <MHz>: why that setting is past the tested limit; nothing when it is not
+  case "$1:$2" in
+    nsi:1068) echo "on 2026-12-05 the board hung within seconds of this switch (the serial console went silent) and needed the power unplugged" ;;
+    mbus:712) echo "it comes from the memory PLL (2136 MHz); on 2026-12-06 it held 5 minutes of 7-Zip, GPU and SSD load and made no measurable difference (latency 1 % lower), but no longer run was tried" ;;
+    mbus:1068) echo "on 2026-12-06 the board hung the moment it was switched (the screen went blue, the serial console silent) and needed the power unplugged" ;;
+  esac
+}
+bus_set() {   # <nsi|mbus> <MHz> [--force]: switch that bus now, until the next restart
+  local bus=$1 want=$2 name past r dt chosen n nr ns b br bs now st
+  if [ "$bus" = nsi ]; then name="NSI (interconnect)"; else name="MBUS (memory bus)"; fi
+  read -r n nr ns b br bs <<< "$(bus_reg read 2> /dev/null || echo "0 - none 0 - none")"
+  if [ "$bus" = nsi ]; then now=$n; st=$ns; else now=$b; st=$bs; fi
+  if [ "$st" = known ] && [ "$now" = "$want" ]; then echo "$name already at $want MHz: nothing switched"; return 0; fi
+  past=$(bus_past "$bus" "$want")
+  if [ -n "$past" ] && [ "${3:-}" != --force ]; then
+    echo "$name not touched: $want MHz is past the tested limit: $past. 'a7a-clock $bus $want --force' sets it anyway."
+    exit 1
+  fi
+  if [ "$bus" = nsi ] && [ "${3:-}" != --force ]; then
+    echo "$name not touched: switched while the board runs, it drops the WiFi until the next restart (2026-12-05 and 12-06; 25 s into a boot it stopped the USB controller). 'a7a-clock nsi boot $want$( [ "$want" = 800 ] && { [ -n "$MAINLINE" ] || nsi_7x_chosen; } && echo " --7x")' sets it from the next start, before USB and WiFi start$( [ "$want" = 1068 ] || echo "; 'a7a-clock nsi $want --force' switches it now anyway")."
+    exit 1
+  fi
+  # away from the vendor's 600 it relies on the shutdown hook for a restart (a warm restart at 800 hung): not without it
+  if [ "$want" != 600 ] && [ ! -x "$NSI_HOOK" ]; then echo "$name not touched: $NSI_HOOK is missing (a restart at 800 hung without it; it comes with the a7a-board-tools package)"; exit 1; fi
+  r=$(bus_reg "$bus" "$want") || { echo "$name not touched: $(bus_why "${name%% *}" ${r:-})"; exit 1; }
+  dt=$(nsi_dt_running); chosen=$(nsi_chosen_here)
+  case "$bus:$want" in
+    nsi:600|nsi:800)
+      if [ "$want" = 600 ] && [ "$chosen" = 600 ]; then echo -n "$name -> $r MHz, the vendor's."
+      else echo -n "$name -> $r MHz until the next restart$( [ -n "$dt" ] && echo " (every start: $chosen MHz; 'a7a-clock nsi boot' sets that)")."; fi
+      echo " If the WiFi or USB devices stop answering, restart the board.$( [ "$want" = 800 ] && echo " A crash or a forced restart at 800 needs the power unplugged.")" ;;
+    mbus:600) echo "$name -> $r MHz, the vendor's" ;;
+    mbus:400|mbus:480) echo "$name -> $r MHz until the next restart (slower than the vendor's 600; 480 made no measurable difference)" ;;
+    *) echo "$name -> $r MHz until the next restart, past the tested limit ($past). If the board stops answering, unplug the power." ;;
+  esac
+}
+nsi_boot() {   # 600 | 800 [--7x]: NSI from every start, in every device tree of the board
+  local t dt rb
+  case "${2:-}" in ""|--7x) ;; *) echo "usage: a7a-clock nsi boot 600|800 [--7x]"; exit 1 ;; esac
+  case "${1:-}" in
+    800)
+      [ -x "$NSI_HOOK" ] || { echo "nsi boot: $NSI_HOOK is missing (a restart at 800 hung without it; it comes with the a7a-board-tools package)"; exit 1; }
+      nsi_boot_apply 800 ${2:+"$2"} || { echo "nsi boot: stopped (above); the choice is as it was (a tree listed above as 'NSI 800' is set: 'a7a-clock nsi boot 600' puts it back)"; exit 1; }
+      # 800 for the vendor's trees only: an earlier 7.x choice is withdrawn with its trees (now at 600), before nsi-boot
+      # is written, so that a fresh nsi-boot never stands beside an old 7.x choice
+      if [ "${2:-}" != --7x ]; then
+        codec_root rm -f "$NSI_7X_CONF" || { echo "nsi boot: $NSI_7X_CONF could not be removed: a7a-nsi.service would give the 7.x trees 800 again; run it again"; exit 1; }
+      fi
+      codec_root mkdir -p "${NSI_BOOT_CONF%/*}" && echo 800 | codec_root tee "$NSI_BOOT_CONF" > /dev/null || { echo "nsi boot: $NSI_BOOT_CONF could not be written ('a7a-clock nsi boot 600' puts the trees back)"; exit 1; }
+      if [ "${2:-}" = --7x ]; then
+        echo 800 | codec_root tee "$NSI_7X_CONF" > /dev/null || { echo "nsi boot: $NSI_7X_CONF could not be written: a7a-nsi.service will not keep the 7.x trees at 800 ('a7a-clock nsi boot 600' puts the trees back)"; exit 1; }
+      fi
+      codec_root systemctl enable a7a-nsi.service > /dev/null 2>&1 || echo "  (a7a-nsi.service could not be enabled: after a kernel update run 'a7a-clock nsi boot 800${2:+ $2}' again)"
+      dt=$(nsi_dt_running)
+      if [ -n "$MAINLINE" ] && [ -z "$dt" ]; then rb=" This kernel's device tree has no NSI setting this tool switches: it keeps its own."
+      elif [ -n "$MAINLINE" ] && [ "${2:-}" != --7x ]; then
+        rb=" This kernel (Linux 7.x) stays at 600"; [ "$dt" != 800 ] || rb="$rb, from the next start: REBOOT to apply"
+        rb="$rb ('a7a-clock nsi boot 800 --7x' for it too)."
+      elif [ "$dt" = 800 ]; then rb=" This start already has it."
+      else rb=" REBOOT to apply."; fi
+      echo "NSI at every start -> 800 MHz in every device tree with its node$( [ "${2:-}" = --7x ] || echo " (the Linux 7.x trees: 600)"): the kernel sets it before USB and WiFi start.$rb ('a7a-clock nsi boot 600' puts the vendor's back.)"
+      t=$(nsi_default_tree)
+      case "$( [ -n "$t" ] && nsi_tree "$t")" in
+        none|unknown) echo "  The default boot entry's tree ($t) has no NSI setting this tool switches: that kernel does not start it at 800." ;;
+        600) if nsi_is_7x "$t"; then echo "  The default boot entry starts Linux 7.x ($t): it stays at 600 ('a7a-clock nsi boot 800 --7x' for it too)."
+             else echo "  The default boot entry's tree ($t) is not one of the board's trees under /usr/lib/linux-image-*: it stays at 600."; fi ;;
+      esac
+      echo "  A crash or a forced restart at 800 can hang the board before it starts again: then unplug the power." ;;
+    600)
+      [ -z "${2:-}" ] || { echo "usage: a7a-clock nsi boot 600   (every tree, the 7.x ones too)"; exit 1; }
+      nsi_boot_apply 600 || { echo "nsi boot: not every tree could be put back (above): the choice stays as it was, run it again"; exit 1; }
+      codec_root rm -f "$NSI_BOOT_CONF" "$NSI_7X_CONF" || { echo "nsi boot: $NSI_BOOT_CONF could not be removed: a7a-nsi.service would set 800 again; run it again"; exit 1; }
+      codec_root systemctl disable a7a-nsi.service > /dev/null 2>&1 || true
+      echo "NSI at every start -> 600 MHz (the vendor's) in every device tree.$( [ "$(nsi_dt_running)" = 800 ] && echo " REBOOT to apply.")" ;;
+    *) echo "usage: a7a-clock nsi boot 600|800 [--7x]"; exit 1 ;;
+  esac
+}
+nsi_set() {
+  case "$1" in
+    status) bus_line ;;
+    600|800|1068) bus_set nsi "$1" "${2:-}" ;;
+    boot) nsi_boot "${2:-}" "${3:-}" ;;
+    reapply)   # a7a-nsi.service (boot, shutdown) and the package's file trigger: a tree that a new kernel brought
+      [ "$(nsi_chosen)" = 800 ] || exit 0
+      nsi_boot_apply 800 --partial || { echo "nsi: a device tree could not be given NSI 800 at every start (above)"; exit 1; }
+      exit 0 ;;
+    *) echo "usage: a7a-clock nsi 600|800|1068 [--force]|boot 600|800 [--7x]|status"; exit 1 ;;
+  esac
+}
+mbus_set() {
+  case "$1" in
+    status) bus_line ;;
+    400|480|600|712|1068) bus_set mbus "$1" "${2:-}" ;;
+    *) echo "usage: a7a-clock mbus 400|480|600|712|1068 [--force]|status"; exit 1 ;;
+  esac
+}
+
 profile_set() {
   local max0 max6
-  max0=$(cat "$POL0/cpuinfo_max_freq")
-  # NOT cpuinfo_max_freq for the bigs: the parked cpu32 experiment leaves a 3.2 GHz
-  # OPP visible, but the CCU PLL clamps at 3.0 — requesting 3.2 only raises voltage
-  # for zero speed (docs/cpu-oc-findings.md). Cap at the real ceiling.
-  max6=3000000
-  [ "$(cat "$POL6/cpuinfo_max_freq")" -lt "$max6" ] && max6=$(cat "$POL6/cpuinfo_max_freq")
+  xtreme_off          # a profile runs at the tested tops: the extreme steps (cpu-extreme) go off with it
+  max0=$(cpu_top "$POL0")
+  # the device tree's top operating point: since 2026-11-30 the tables end where the board was measured (A76 2600
+  # through patch 0007's PLL limit, A55 2184), so the top is a rate the PLL really makes
+  max6=$(cpu_top "$POL6")
+  if [ -n "$MAINLINE" ]; then
+    # Linux 7.x: the CPU caps only; the memory runs at the boot firmware's clock and the L3 at its stock 780 MHz there
+    case "$1" in
+      eco) set_caps $(caps_for power-saver) "$PS_RAM" ;;
+      balanced) set_caps $(caps_for balanced) "$RAM_FULL" ;;
+      oc|dynoc) set_caps "$max0" "$max6" "$RAM_FULL" ;;
+      *) echo "usage: a7a-clock profile eco|balanced|oc|dynoc" >&2; exit 1 ;;
+    esac
+    echo "profile: $1 (littles<=$(( $(cat "$POL0/scaling_max_freq")/1000 )), bigs<=$(( $(cat "$POL6/scaling_max_freq")/1000 )); Linux $(kver): the memory stays at the boot firmware's clock and the DSU at its stock 780 MHz)"
+    return 0
+  fi
   case "$1" in eco|balanced|dynoc) dsu_fits "$DSU_DYN_KO" ;; oc) dsu_fits "$DSU_OC_KO" ;; esac
   case "$1" in
   eco)
-    unload_dsu; set_caps 1196000 1512000 854400000
+    unload_dsu; set_caps $(caps_for power-saver) "$PS_RAM"
     sudo insmod "$DSU_DYN_KO"
-    echo "profile: eco (littles<=1196, bigs<=1512, RAM 854, DSU dynamic)" ;;
+    echo "profile: eco (littles<=$(( $(cat "$POL0/scaling_max_freq")/1000 )), bigs<=$(( $(cat "$POL6/scaling_max_freq")/1000 )), RAM 854, DSU dynamic)" ;;
   balanced)
-    unload_dsu; set_caps "$max0" "$max6" "$RAM_FULL"
+    unload_dsu; set_caps $(caps_for balanced) "$RAM_FULL"
     sudo insmod "$DSU_DYN_KO"
-    echo "profile: balanced (full CPU, RAM full, DSU dynamic to bin max)" ;;
+    echo "profile: balanced (littles<=$(( $(cat "$POL0/scaling_max_freq")/1000 )), bigs<=$(( $(cat "$POL6/scaling_max_freq")/1000 )), RAM full, DSU dynamic to bin max)" ;;
   oc)
     unload_dsu; set_caps "$max0" "$max6" "$RAM_FULL"
     sudo insmod "$DSU_OC_KO" freq=$OC_HZ uv=$OC_UV
@@ -335,17 +978,23 @@ profile_set() {
 # not have). The DSU module is optional: without one for this kernel the clocks are set and the DSU stays stock.
 power_set() {
   local gov l b ram max0 max6
-  max0=$(cat "$POL0/cpuinfo_max_freq")
-  max6=3000000; [ "$(cat "$POL6/cpuinfo_max_freq")" -lt "$max6" ] && max6=$(cat "$POL6/cpuinfo_max_freq")
+  case "${1:-}" in power-saver|balanced|performance) xtreme_off ;; esac   # the tested tops: extreme steps off
+  max0=$(cpu_top "$POL0")
+  max6=$(cpu_top "$POL6")
   case "${1:-}" in
-    power-saver) gov=schedutil;   l=1196000; b=1512000; ram=854400000 ;;
-    balanced)    gov=schedutil;   l=$max0;   b=$max6;   ram=$RAM_FULL ;;
-    performance) gov=performance; l=$max0;   b=$max6;   ram=$RAM_FULL ;;
+    power-saver) gov=schedutil;   read -r l b <<< "$(caps_for power-saver)"; ram=$PS_RAM ;;
+    balanced)    gov=schedutil;   read -r l b <<< "$(caps_for balanced)"; ram=$RAM_FULL ;;
+    # the top steps when the load asks for them (2026-12-01; until then the clocks were held at the top all the time)
+    performance) gov=schedutil;   l=$(opp_at_most "$POL0" "$PERF_L");   b=$(opp_at_most "$POL6" "$PERF_B");   ram=$RAM_FULL ;;
     *) echo "usage: a7a-clock power power-saver|balanced|performance"; exit 1 ;;
   esac
   grep -qwF "$gov" "$POL0/scaling_available_governors" || gov=schedutil
   local p; for p in /sys/devices/system/cpu/cpufreq/policy*; do echo "$gov" | sudo tee "$p/scaling_governor" > /dev/null; done
   set_caps "$l" "$b" "$ram"
+  if [ -n "$MAINLINE" ]; then
+    echo "power: $1 (governor $gov, CPU caps $(( $(cat "$POL0/scaling_max_freq")/1000 ))/$(( $(cat "$POL6/scaling_max_freq")/1000 )) MHz; Linux $(kver): the memory at the boot firmware's clock, the DSU at its stock 780 MHz)"
+    return 0
+  fi
   # the plain dynamic module and nothing else: the L3 button "with the load + 1352" and the dynoc preset load the same
   # module with an over-bin rung (oc_hz), which a change of profile takes away like the CPU and memory clocks above (on
   # the board 2026-11-17, Balanced after dynoc kept the 1352 MHz rung); a dsu_oc beside it (two runs at once) goes too
@@ -363,6 +1012,63 @@ power_now() {
   case "$a" in a7a-powersave) echo "Power Save" ;; a7a-balanced) echo "Balanced" ;; a7a-performance) echo "Performance" ;; "") ;; *) echo "$a (not an a7a profile)" ;; esac
 }
 
+# check's GPU, memory and NPU sections on Linux 7.x (run inside check: its ok/bad/note, want_ram and topf_ram)
+check_gpu_mainline() {
+  local cur cur2 top param real mv tmv want gov asked
+  [ -d "$GPU_DF" ] || { bad "the GPU driver (pvrsrvkm) is not loaded: no GPU clock"; return 0; }
+  gov=$(cat "$GPU_DF/governor" 2> /dev/null || echo "?")
+  param=$(cat "$GPU_PARAM" 2> /dev/null || true)
+  # the driver's step, the real clock, the rail, the step again: heat can move the step between the reads (the CPU
+  # section reads again for the same reason); a moved step is said so, not judged
+  cur=$(( $(cat "$GPU_DF/cur_freq" 2> /dev/null || echo 0) / 1000000 ))
+  real=$(clk_mhz gpu0); mv=$(gpu_rail_mv)
+  cur2=$(( $(cat "$GPU_DF/cur_freq" 2> /dev/null || echo 0) / 1000000 ))
+  top=$(tr ' ' '\n' 2> /dev/null < "$GPU_DF/available_frequencies" | grep . | sort -n | tail -1 || true)
+  top=$(( ${top:-0} / 1000000 ))
+  tmv=$(gpu_opps | awk -v c="$cur" '$1 == c { print $2 }')
+  if [ "$cur" != "$cur2" ]; then note "the GPU's step moved while it was read ($cur, then $cur2 MHz: heat steps it): run check again"
+  elif [ -z "$real" ]; then note "the GPU clock cannot be read (clk_summary needs sudo)"
+  elif [ $(( real - cur )) -gt 12 ] || [ $(( cur - real )) -gt 12 ]; then bad "GPU at $real MHz, its driver asked for $cur MHz"
+  else ok "GPU at $real MHz @ ${mv:-?} mV"
+    if [ -n "$mv" ] && [ -n "$tmv" ] && [ "$mv" -lt "$tmv" ]; then bad "GPU rail at $mv mV, the device tree's table asks for $tmv mV at $cur MHz"; fi
+  fi
+  want=$(gpu_opps | awk -v p="${param:-0}" '$1 <= p { t = $1 } END { print t }')
+  if [ "$top" = 0 ]; then bad "the GPU driver lists no steps ($GPU_DF/available_frequencies)"
+  elif [ -n "$want" ] && [ "$top" -ne "$want" ]; then bad "the GPU's top step is $top MHz, pvrsrvkm gpu_mhz=$param asks for $want"
+  else ok "top step $top MHz (pvrsrvkm gpu_mhz=${param:-?}), governor $gov"; fi
+  if [ "$cur" -lt "$top" ] && [ "$gov" = performance ]; then note "GPU at $cur MHz of $top: stepped down by heat (gpu-thermal)"; fi
+  asked=$(gpu_asked)
+  if [ -n "$asked" ] && [ -z "$(gpu_opps | awk -v c="$asked" '$1 == c')" ]; then bad "$GPU_MODCONF asks for gpu_mhz=$asked: not an operating point of the device tree ($(gpu_opps | awk '{printf "%s ", $1}'))"
+  elif [ -n "$asked" ] && [ "$asked" != "$param" ]; then note "GPU from the next 7.x start: $asked MHz"; fi
+  modconf_others pvrsrvkm gpu_mhz "$GPU_MODCONF"
+}
+check_ram_npu_mainline() {
+  local r param real asked
+  r=$(clk_mhz pll-ddr)
+  if [ -z "$r" ]; then note "the memory clock cannot be read (clk_summary needs sudo)"
+  else
+    topf_ram=$r
+    if [ -n "$want_ram" ] && [ "$r" -gt "$want_ram" ] && [ "$(ramboot_now | cut -d' ' -f1)" = "$r" ]; then
+      note "memory at $r MHz from the boot firmware (a7a-clock ram-boot): past the tested limit ('a7a-clock ram-boot 2136' puts the 2136 firmware back)"
+    elif [ -n "$want_ram" ] && [ "$r" -ne "$want_ram" ]; then bad "memory at $r MHz, the image says $want_ram (the wrong boot0 for this variant?)"
+    else ok "memory at $r MHz, the boot firmware's (Linux $(kver) has no memory clock control)"; fi
+  fi
+  echo "-- NPU"
+  if [ ! -r "$NPU_PARAM" ]; then note "the NPU driver (vipcore) is not loaded"
+  else
+    param=$(cat "$NPU_PARAM"); real=$(clk_mhz npu)
+    if [ -z "$real" ]; then note "the NPU clock cannot be read (clk_summary needs sudo)"
+    elif [ $(( real - param )) -gt 2 ] || [ $(( param - real )) -gt 2 ]; then bad "NPU at $real MHz, vipcore npu_mhz asks for $param"
+    else ok "NPU at $real MHz (vipcore npu_mhz=$param)"; fi
+  fi
+  asked=$(npu_asked)
+  case " $NPU_STEPS " in
+    *" ${asked:-1008} "*) [ -z "$asked" ] || [ -z "$param" ] || [ "$asked" = "$param" ] || note "NPU from the next 7.x start: $asked MHz" ;;
+    *) bad "$NPU_MODCONF asks for npu_mhz=$asked: not one of $NPU_STEPS" ;;
+  esac
+  modconf_others vipcore npu_mhz "$NPU_MODCONF"
+}
+
 # check: read-only. "The image boots at these clocks" is a claim about five clock domains; this says for each
 # whether it holds on this board right now, and whether the panel's tools are there to change it.
 check() {
@@ -370,27 +1076,58 @@ check() {
   ok()   { printf "  PASS  %s\n" "$*"; }
   bad()  { printf "  FAIL  %s\n" "$*"; fails=$((fails+1)); }
   note() { printf "  WARN  %s\n" "$*"; warns=$((warns+1)); }
-  local variant want_ram want_gpu want_big want_little
+  local variant want_ram pll_dt
   variant=$(sed -n 's/^variant=//p' $VF 2>/dev/null || true)
   want_ram=$(sed -n 's/^ram=\([0-9]*\) MHz.*/\1/p' $VF 2>/dev/null || true)
-  want_gpu=$(sed -n 's/^gpu=\([0-9]*\) MHz.*/\1/p' $VF 2>/dev/null || true)
-  want_big=$(sed -n 's/^cpu=.*A76 \([0-9]*\) MHz.*/\1/p' $VF 2>/dev/null || true)
-  want_little=$(sed -n 's/^cpu=.*A55 \([0-9]*\) MHz.*/\1/p' $VF 2>/dev/null || true)
   if [ -n "$variant" ]; then echo "=== a7a-clock check: the '$variant' image ==="
   else echo "=== a7a-clock check: no $VF (not a published image), compared with what the hardware offers ==="; fi
 
+  # which device tree runs: the kernel packages' (the oc clocks: it raises the A76 PLL limit, a7a,cpu-b-max-mhz) or
+  # the standard one (the vendor's tables, no limit raised). The image's cpu=/gpu= lines are not compared: a kernel
+  # update changes the clocks, never that file (review 2026-11-30), and the tables' tops differ per speed bin.
+  echo "-- device tree"
+  pll_dt=$(od -An -tu4 --endian=big /proc/device-tree/soc@3000000/cpupll_ccu@8870000/a7a,cpu-b-max-mhz 2>/dev/null | tr -d ' ' || true)
+  # Linux 7.x's trees have no vendor PLL limit to read: its CPU PLL driver makes the table's steps (checked below)
+  if [ -n "$MAINLINE" ]; then ok "Linux $(kver)'s device tree (its CPU tables are checked against the PLLs below)"
+  else case "$variant:${pll_dt:+oc}" in
+    oc:oc) ok "the oc device tree (A76 PLL limit $pll_dt MHz)" ;;
+    standard:) ok "the standard device tree (the vendor's clock tables)" ;;
+    oc:) bad "no A76 PLL limit in the running device tree: a standard tree, or a kernel from before 2026-11-30 (its 3000/2800 MHz tables ran at 2236/2184; dnf does not update kernels: the measured clocks come with a newer image)" ;;
+    standard:oc) bad "the running device tree is the oc one (A76 PLL limit $pll_dt MHz), not the standard image's" ;;
+    *:oc) ok "the kernel packages' device tree (A76 PLL limit $pll_dt MHz)" ;;
+    *) note "no A76 PLL limit in the running device tree: the vendor's clock tables, or a kernel from before 2026-11-30" ;;
+  esac; fi
+
   echo "-- CPU"
-  local p name want top cap gov cur
+  local p name top cap gov cur real pair moved col perf
+  if xtreme_on_now; then note "CPU extreme steps ON until the next restart or profile ($(xtreme_names) MHz): past the tested limit ('a7a-clock cpu-extreme off')"; fi
   for p in "$POL0" "$POL6"; do
     [ -d "$p" ] || { bad "$(basename "$p") is missing: no clock control for that cluster"; continue; }
-    if [ "$p" = "$POL6" ]; then name="A76 (big)"; want=${want_big:-3000}; else name="A55 (little)"; want=${want_little:-2800}; fi
-    top=$(( $(cat "$p/cpuinfo_max_freq" 2>/dev/null || echo 0) / 1000 )); cap=$(( $(cat "$p/scaling_max_freq" 2>/dev/null || echo 0) / 1000 ))
-    gov=$(cat "$p/scaling_governor" 2>/dev/null || echo "?"); cur=$(( $(cat "$p/scaling_cur_freq" 2>/dev/null || echo 0) / 1000 ))
-    # the big cluster's table may list a 3.2 GHz point that the PLL clamps to 3.0 (docs/cpu-oc-findings.md)
-    [ "$p" = "$POL6" ] && [ "$top" -gt 3000 ] && top=3000
-    if [ "$top" -ge "$want" ]; then ok "$name: operating points up to $top MHz"
-    else bad "$name: operating points end at $top MHz, the image says $want (the overclocked device tree is not the one that booted)"; fi
-    if [ "$cap" -lt "$top" ] && [ "$(power_now)" = "Power Save" ]; then ok "$name: capped at $cap MHz by the Power Save profile (KDE's power slider)"
+    if [ "$p" = "$POL6" ]; then name="A76 (big)"; col=2; else name="A55 (little)"; col=1; fi
+    # the table's top without the extreme steps (cpu-extreme on lifts cpuinfo_max_freq to them)
+    top=$(( $(tr ' ' '\n' < "$p/scaling_available_frequencies" 2>/dev/null | sort -n | tail -1 | grep . || cat "$p/cpuinfo_max_freq" 2>/dev/null || echo 0) / 1000 )); cap=$(( $(cat "$p/scaling_max_freq" 2>/dev/null || echo 0) / 1000 ))
+    gov=$(cat "$p/scaling_governor" 2>/dev/null || echo "?")
+    pair=$(cpu_pair "$p"); cur=$(( $(echo "$pair" | cut -d' ' -f1) / 1000 )); real=$(( $(echo "$pair" | cut -d' ' -f2) / 1000 ))
+    [ "$(echo "$pair" | cut -d' ' -f1)" = "$(echo "$pair" | cut -d' ' -f3)" ] && moved= || moved=1
+    ok "$name: operating points up to $top MHz"
+    # a cap above the usable top with the extreme steps off: cpufreq can still ask for one (once boost was on, this
+    # kernel keeps the extreme top as the cluster's limit), at its 1460 mV, while the PLL limit is back down
+    if [ "$cap" -gt "$top" ] && ! xtreme_on_now; then bad "$name: capped at $cap MHz, above the $top MHz top with the extreme steps off: 'a7a-clock cpumax max max' or a profile puts it back"; fi
+    # the PLL must make what cpufreq asked for (within one 26 MHz step): Allwinner's limit used to stop it short
+    if [ "$real" -eq 0 ]; then note "$name: the real clock cannot be read (cpuinfo_cur_freq needs sudo)"; cur=$(( $(cat "$p/scaling_cur_freq" 2>/dev/null || echo 0) / 1000 ))
+    elif [ $(( cur - real )) -le 26 ] && [ $(( real - cur )) -le 26 ]; then ok "$name: the PLL makes the $cur MHz cpufreq asked for (real $real MHz)"
+    elif [ -n "$moved" ]; then note "$name: the clock kept moving while it was read (cpufreq $cur MHz, PLL $real MHz): run check again, or with 'a7a-clock cpu performance'"
+    else bad "$name: cpufreq says $cur MHz, the PLL makes $real MHz (a kernel without patch 0007's PLL limit, or a device tree without a7a,cpu-b-max-mhz)"; fi
+    # a cap is the profile's only when it is that profile's own (a preset run after the slider sets other caps)
+    if [ "$cap" -lt "$top" ] && [ "$(power_now)" = "Power Save" ] && [ "${cap}000" = "$(caps_for power-saver | cut -d' ' -f$col)" ]; then
+      ok "$name: capped at $cap MHz by the Power Save profile (KDE's power slider)"
+    elif [ "$cap" -lt "$top" ] && [ "$(power_now)" = Balanced ] && [ "${cap}000" = "$(caps_for balanced | cut -d' ' -f$col)" ]; then
+      if [ "$col" = 1 ]; then perf=$(( $(opp_at_most "$POL0" "$PERF_L") / 1000 )); else perf=$(( $(opp_at_most "$POL6" "$PERF_B") / 1000 )); fi
+      ok "$name: follows the load up to $cap MHz, Balanced's limit (Performance in KDE's power slider goes up to $perf)"
+    elif [ "$cap" -lt "$top" ] && [ "$col" = 2 ] && [ "$(power_now)" = Performance ] && [ "${cap}000" = "$(opp_at_most "$POL6" "$PERF_B")" ]; then
+      ok "$name: follows the load up to $cap MHz, Performance's limit (the $top MHz top only with the oc or dynoc preset: under the local model's load it crashed programs)"
+    elif [ "$cap" -lt "$top" ] && [ "$col" = 1 ] && [ "$(power_now)" = Performance ] && [ "${cap}000" = "$(opp_at_most "$POL0" "$PERF_L")" ]; then
+      ok "$name: follows the load up to $cap MHz, Performance's limit (the $top MHz top only with the oc or dynoc preset: with the whole chip loaded it did not hold)"
     elif [ "$cap" -lt "$top" ]; then note "$name: capped at $cap MHz (a7a-clock cpumax max max lifts the cap)"
     elif [ "$gov" = performance ]; then
       if [ "$cur" -ge $(( cap * 99 / 100 )) ]; then ok "$name: runs at $cur MHz (governor performance)"
@@ -400,6 +1137,7 @@ check() {
 
   echo "-- GPU"
   local dt_hz gpu_mhz mv deflabel
+  if [ -n "$MAINLINE" ]; then check_gpu_mainline; else
   dt_hz=$(od -An -tu4 --endian=big "/proc/device-tree$GPU_NODE/clk_rate" 2>/dev/null | tr -d ' ' || true)
   gpu_mhz=$(sudo grep -E "^ +gpu0 " /sys/kernel/debug/clk/clk_summary 2>/dev/null | awk '{print int($5/1000000)}' | head -1 || true)
   mv=$(for r in /sys/class/regulator/regulator.*; do case "$(cat "$r/name" 2>/dev/null)" in *dcdc4*) echo $(( $(cat "$r/microvolts") / 1000 ));; esac; done | head -1)
@@ -408,32 +1146,95 @@ check() {
   # above 800 MHz the driver programs the PLL, which makes steps, not every number (1300 becomes what it can)
   elif [ -n "$dt_hz" ] && ! awk -v a="$gpu_mhz" -v b="$(( dt_hz / 1000000 ))" 'BEGIN { d = a - b; if (d < 0) d = -d; exit !(d <= 12) }'; then bad "GPU at $gpu_mhz MHz, its boot entry ($deflabel) asks for $(( dt_hz / 1000000 )) MHz"
   else ok "GPU at $gpu_mhz MHz @ ${mv:-?} mV (boot entry $deflabel)"; fi
-  case "$deflabel" in g_*) : ;; *) [ -z "$want_gpu" ] || [ -z "$gpu_mhz" ] || [ "$gpu_mhz" -eq "$want_gpu" ] || bad "GPU at $gpu_mhz MHz on the image's own boot entry, the image says $want_gpu" ;; esac
   [ -n "$dt_hz" ] || note "this boot's device tree has no GPU clk_rate: the driver runs its default"
   command -v fdtput >/dev/null 2>&1 && ok "fdtput is there: 'a7a-clock gpu <MHz>' can make boot entries" || note "fdtput missing: 'a7a-clock gpu' cannot work (sudo dnf install dtc)"
   [ -f "$BASE_DTB" ] && ok "base device tree for new GPU entries: $BASE_DTB" || bad "base device tree missing: $BASE_DTB"
+  fi
 
   echo "-- RAM"
-  local dev label wantv topf curf
-  for dev in "$DMC:memory controller:${want_ram:-}" "$NPU:NPU:"; do
+  local dev label wantv topf curf topf_ram=0 devs=("$DMC:memory controller:${want_ram:-}" "$NPU:NPU:")
+  if [ -n "$MAINLINE" ]; then devs=(); check_ram_npu_mainline; fi
+  for dev in "${devs[@]}"; do
     label=${dev#*:}; wantv=${label#*:}; label=${label%%:*}; dev=${dev%%:*}
     [ "$label" = NPU ] && echo "-- NPU"
     [ -d "$dev" ] || { bad "$label: $dev is missing (no devfreq device: its clock cannot be read or set)"; continue; }
     topf=$(tr ' ' '\n' < "$dev/available_frequencies" | sort -n | tail -1); topf=$(( ${topf:-0} / 1000000 )); curf=$(devfreq_now "$dev" 2>/dev/null || echo 0); curf=$(( ${curf:-0} / 1000000 ))
-    if [ -n "$wantv" ] && [ "$topf" -ne "$wantv" ]; then bad "$label: the boot firmware offers $topf MHz at most, the image says $wantv (the wrong boot0 for this variant?)"
+    [ "$label" = NPU ] || topf_ram=$topf
+    if [ -n "$wantv" ] && [ "$topf" -ne "$wantv" ] && [ "$label" = "memory controller" ] && [ "$topf" -gt "$wantv" ] && [ "$(ramboot_now | cut -d' ' -f1)" = "$topf" ]; then
+      note "$label: at $topf MHz from the boot firmware (a7a-clock ram-boot): past the tested limit ('a7a-clock ram-boot 2136' puts the 2136 firmware back)"
+    elif [ -n "$wantv" ] && [ "$topf" -ne "$wantv" ]; then bad "$label: the boot firmware offers $topf MHz at most, the image says $wantv (the wrong boot0 for this variant?)"
     else ok "$label: offers $(tr ' ' '\n' < "$dev/available_frequencies" | sort -n | awk '{printf "%d ", $1/1000000}')MHz"; fi
     if [ "$curf" -eq "$topf" ]; then ok "$label: runs at $curf MHz"
+    elif [ "$label" = "memory controller" ] && [ "$curf" -eq $(( PS_RAM / 1000000 )) ] && [ "$(power_now)" = "Power Save" ]; then
+      ok "$label: at $curf MHz, the Power Save profile's memory clock (KDE's power slider; $topf with Balanced or Performance)"
+    elif [ "$label" = NPU ]; then note "NPU: at step $curf, which runs $(npu_real "$curf") MHz (governor $(cat "$dev/governor")): 'a7a-clock npu $topf' sets the full $topf"
     else note "$label: at $curf MHz of $topf (governor $(cat "$dev/governor")): 'a7a-clock $( [ "$label" = NPU ] && echo npu || echo ram ) $topf' sets it"; fi
   done
+
+  local rbn
+  rbn=$(ramboot_now | cut -d' ' -f1)
+  if [ "$topf_ram" -gt 0 ] && [ -n "$rbn" ] && [ "$rbn" != none ] && [ "$rbn" != - ] && [ "$rbn" -ne "$topf_ram" ]; then note "memory controller: the boot firmware trains $rbn MHz from the next start (a7a-clock ram-boot): RESTART to apply"; fi
+  if [ "$rbn" = - ]; then bad "memory controller: the boot0 at sector 256 does not check ('a7a-clock ram-boot 2136' writes the kept one back)"; fi
 
   echo "-- DSU/L3"
   local dsu ko vm
   dsu=$(sudo grep -m1 ' cpu_dsu ' /sys/kernel/debug/clk/clk_summary 2>/dev/null | awk '{print int($5/1000000)}' || true)
-  [ -n "$dsu" ] && ok "DSU/L3 at $dsu MHz (module: $(dsu_modules | sed 's/^$/none, stock/'))" || note "the DSU clock cannot be read"
+  if [ -n "$MAINLINE" ]; then
+    dsu=$(clk_mhz cpu-dsu cpu_dsu)
+    if [ -z "$dsu" ]; then note "the DSU clock cannot be read (clk_summary needs sudo)"
+    else note "DSU/L3 at $dsu MHz, stock: Linux $(kver) has no DSU module (the vendor's 6.6 kernel scales it with the load up to 1274)"; fi
+  elif [ -z "$dsu" ]; then note "the DSU clock cannot be read"
+  elif [ "$dsu" -gt $((OC_HZ/1000000)) ]; then note "DSU/L3 at $dsu MHz: past the tested limit (a profile, or 'a7a-clock dsu dyn', puts it back)"
+  else ok "DSU/L3 at $dsu MHz (module: $(dsu_modules | sed 's/^$/none, stock/'))"; fi
   for ko in "$DSU_OC_KO" "$DSU_DYN_KO"; do
+    [ -z "$MAINLINE" ] || break
     if vm=$(dsu_fits "$ko"); then ok "$(basename "$ko") is built for this kernel ($ko)"
     else bad "$vm: 'a7a-clock dsu', the profiles and the panel's DSU buttons cannot work"; fi
   done
+
+  echo "-- interconnect"
+  local nn nreg nst bn breg bst dt chosen t tm w off=""
+  read -r nn nreg nst bn breg bst <<< "$(bus_reg read 2>/dev/null || echo "0 - none 0 - none")"
+  dt=$(nsi_dt_running); chosen=$(nsi_chosen_here)
+  case "$nst" in
+    known)
+      if [ "$nn" = 600 ]; then ok "NSI at 600 MHz$( [ "$dt" = 800 ] && echo ", by hand until the next restart (the kernel starts it at 800)" || echo ", the vendor's")"
+      elif [ ! -x "$NSI_HOOK" ]; then bad "NSI at $nn MHz without $NSI_HOOK: a warm restart at 800 hung; 'a7a-clock nsi 600' before restarting"
+      elif [ "$nn" = 800 ] && [ "$dt" = 800 ] && [ "$chosen" = 800 ]; then ok "NSI at 800 MHz, set by the kernel at every start (a7a-clock nsi boot 800$( { [ -n "$MAINLINE" ] || nsi_7x_chosen; } && echo " --7x"))"
+      elif [ "$nn" = 800 ] && [ "$dt" = 800 ]; then ok "NSI at 800 MHz, set by the kernel at this start"
+      elif [ "$nn" = 800 ]; then ok "NSI at 800 MHz, set by hand until the next restart"
+      else note "NSI at $nn MHz, by hand: past the tested limit (1068 hung the board within seconds)"; fi ;;
+    half) note "NSI at $nn MHz: a switch was cut short ('a7a-clock nsi 600 --force' finishes it)" ;;
+    *) note "NSI: $(bus_why NSI "$nreg" "$nst")" ;;
+  esac
+  if [ -n "$dt" ] && [ "$dt" != "$chosen" ]; then note "NSI at every start: $chosen chosen, the running device tree starts it at $dt: REBOOT to apply"; fi
+  # every tree against the choice for its kind: the vendor's trees the choice, the 7.x ones 800 only when chosen for 7.x
+  # (a 7.x tree this tool does not know is named apart: no command of this tool writes it)
+  local want66 want7x unk=""
+  want66=$(nsi_chosen); if nsi_7x_chosen; then want7x=800; else want7x=600; fi
+  for t in $(codec_trees); do
+    tm=$(nsi_tree "$t"); if nsi_is_7x "$t"; then w=$want7x; else w=$want66; fi
+    if [ "$tm" = unknown ] && nsi_is_7x "$t"; then t=${t%/allwinner/*}; unk="$unk ${t##*/}"; continue; fi
+    t=${t%/allwinner/*}
+    case "$tm" in none|"$w") ;; *) off="$off ${t##*/} ($tm, chosen $w)" ;; esac
+  done
+  [ -z "$off" ] || note "NSI at every start: not as chosen in:$off ('a7a-clock nsi boot $want66$( [ "$want7x" = 800 ] && echo " --7x")' sets every tree)"
+  [ -z "$unk" ] || note "NSI at every start: a Linux 7.x tree whose NSI setting this tool does not know (left as it is):$unk"
+  t=$(nsi_default_tree)
+  if [ "$want66" = 800 ] && [ -n "$t" ] && [ "$(nsi_tree "$t")" = none ]; then note "NSI at every start: 800 chosen, but the default boot entry's tree has no NSI setting this tool switches ($t)"; fi
+  if [ -z "$dt" ] && [ -n "$MAINLINE" ] && [ "$want66" = 800 ] && [ "$want7x" = 800 ]; then note "NSI at every start: 800 chosen, but this kernel's device tree has no NSI setting this tool switches"; fi
+  case "$bst" in
+    known)
+      case "$bn" in
+        600) ok "MBUS (memory bus) at 600 MHz, the vendor's" ;;
+        400|480) note "MBUS (memory bus) at $bn MHz, by hand: slower than the vendor's 600" ;;
+        *) note "MBUS (memory bus) at $bn MHz, by hand: past the tested limit" ;;
+      esac
+      if [ "$bn" != 600 ] && [ ! -x "$NSI_HOOK" ]; then bad "MBUS at $bn MHz without $NSI_HOOK, which puts it back before a restart: 'a7a-clock mbus 600' first"; fi ;;
+    half) note "MBUS (memory bus) at $bn MHz: a switch was cut short ('a7a-clock mbus 600' finishes it)" ;;
+    none) ;;
+    *) note "MBUS: $(bus_why MBUS "$breg" "$bst")" ;;
+  esac
 
   echo "-- stress test"
   if command -v glmark2-es2-wayland >/dev/null 2>&1 || command -v glmark2-es2 >/dev/null 2>&1; then ok "glmark2 is there: 'a7a-clock soak' can test a GPU clock"
@@ -458,6 +1259,10 @@ CODEC_KEEP=/var/lib/a7a/codec
 AC101_DTB=/usr/local/bin/a7a-ac101-dtb
 CODEC_NODE=/soc@3000000/twi@7085000/ac101@1a
 codec_trees() { local f; for f in /usr/lib/linux-image-*/allwinner/sun60i-a733-cubie-a7a.dtb; do [ -f "$f" ] && echo "$f"; done; return 0; }
+# the trees the codec switch is for: those with the vendor's AC101B node. A 7.3 (mainline) kernel's tree has none (its
+# sound is not the BSP's): the switch could only fail there, and it stopped at the first such tree, so a7a-codec.service
+# failed at every boot and the trees after it (the gpu* copies) were never looked at (2026-12-06)
+codec_switch_trees() { local f; for f in $(codec_trees); do LC_ALL=C grep -qaF 'allwinner,sunxi-ac101b' "$f" && echo "$f"; done; return 0; }
 codec_kept() { local d=${1%/allwinner/*}; echo "$CODEC_KEEP/${d##*/}.dtb"; }   # linux-image-<release>[-standard], linux-image-gpu<MHz>v<mV>
 codec_has_ac101() { [ "$(fdtget "$1" "$CODEC_NODE" status 2> /dev/null)" = okay ]; }
 # root (the unit) runs it all itself: sudo would add a PAM session and journal lines to every boot
@@ -474,7 +1279,7 @@ codec_ac101() {
   command -v fdtput > /dev/null 2>&1 || { echo "fdtput missing (package dtc): sudo dnf install dtc"; return 1; }
   local f t out tmp todo=() n=0
   tmp=$(mktemp -d)
-  for f in $(codec_trees); do
+  for f in $(codec_switch_trees); do
     t=$tmp/$n.dtb; n=$((n + 1))
     if ! out=$(python3 "$AC101_DTB" "$f" "$t" 2>&1); then echo "  $f: $out"; rm -rf "$tmp"; return 1; fi
     cmp -s "$f" "$t" || todo+=("$f" "$t")
@@ -500,7 +1305,7 @@ codec_ac101() {
 codec_ac101b() {
   local f k t bad=0
   t=$(mktemp)
-  for f in $(codec_trees); do
+  for f in $(codec_switch_trees); do
     codec_has_ac101 "$f" || continue
     k=$(codec_kept "$f")
     if [ -e "$k" ]; then
@@ -516,7 +1321,10 @@ codec_ac101b() {
     n=$(basename "$k" .dtb); [ -d "/usr/lib/linux-image-${n#linux-image-}" ] || codec_root rm -f "$k"
   done
   codec_root sync
-  for f in $(codec_trees); do codec_has_ac101 "$f" && { echo "  $f: still has the AC101"; bad=1; }; done
+  for f in $(codec_switch_trees); do codec_has_ac101 "$f" && { echo "  $f: still has the AC101"; bad=1; }; done
+  # a tree put back from a copy kept before a fan switch (an older a7a-clock did not keep the copies with the fan):
+  # the fan wiring of the choice again
+  fan_apply "$(fan_chosen)" --partial > /dev/null || echo "  the fan's wiring is not the chosen one in every tree: run 'a7a-clock fan $(fan_chosen)'"
   return $bad
 }
 
@@ -542,8 +1350,11 @@ codec_status() {
   choice=$(cat "$CODEC_CONF" 2> /dev/null || true)
   [ -n "$choice" ] || choice="AC101B, the trees as the packages have them"
   echo "3.5 mm jack: the running device tree describes the $run; the choice is $choice"
-  for f in $(codec_trees); do
+  for f in $(codec_switch_trees); do
     if codec_has_ac101 "$f"; then echo "  $f: AC101"; else echo "  $f: AC101B"; fi
+  done
+  for f in $(codec_trees); do
+    LC_ALL=C grep -qaF 'allwinner,sunxi-ac101b' "$f" || echo "  $f: no codec node of the vendor's kernel (another kernel's tree): left as it is"
   done
   if grep -q '\[allwinnerac101 *\]\|\[sunxiac101b *\]' /proc/asound/cards 2> /dev/null; then
     echo "  the jack's sound card: $(sed -n 's/^ *[0-9]* \[[^]]*\]: \(allwinner-ac101\|sunxi-ac101b\) .*/\1/p' /proc/asound/cards | head -n 1)"
@@ -583,8 +1394,8 @@ codec_state() {
   local run choice card="" f all=1 any=0
   run=$(codec_running)
   choice=$(cat "$CODEC_CONF" 2> /dev/null || true)
-  for f in $(codec_trees); do if codec_has_ac101 "$f"; then any=1; else all=0; fi; done
-  [ -n "$(codec_trees)" ] || all=0
+  for f in $(codec_switch_trees); do if codec_has_ac101 "$f"; then any=1; else all=0; fi; done
+  [ -n "$(codec_switch_trees)" ] || all=0
   grep -q '\[sunxiac101b *\]' /proc/asound/cards 2> /dev/null && card=AC101B
   grep -q '\[allwinnerac101 *\]' /proc/asound/cards 2> /dev/null && card=AC101
   if [ "$card" = AC101 ]; then
@@ -635,6 +1446,500 @@ codec_set() {
   esac
 }
 
+# the fan (2026-12-01). The board's fan plug (schematic page 19): + is VCC5V0_SYS, - is the drain of Q1 (AO3416A),
+# which S_PWM0_7 switches. The kernel packages' trees drive a 5 V fan on that plug ("5v": cooling-levels 0 102 153 204
+# 255 = off/40/60/80/100 %, PWM period 25000 ns; the curve's trips are at 45/55/65/75 C in the A55, A76 and GPU zones
+# and the fan follows the hottest). `fan 12v` is for a 4-pin 12 V fan powered from a booster, the fan's ground also on
+# a ground pin of the board, its PWM wire on the plug's - pin and nothing on the plug's +: Q1 then pulls the fan's PWM
+# wire low, so a longer pulse is a SLOWER fan, and the levels run backwards (255 153 102 51 1 = the fan's slowest/40/
+# 60/80/100 %; never 0, which switches the PWM off) at 25 kHz (period 40000 ns, the 4-pin fan standard). Whenever
+# Linux does not drive it (off, booting, shutting down) a 4-pin fan wired so runs at full speed. Only those two
+# properties of the fan node change, in place, in every tree of the board, each result checked (nothing else in the
+# tree changed); `fan 5v` writes the packages' values back. The choice must match the wiring: a fan on the plug's +
+# and - in 12v mode, or a 4-pin fan in 5v mode, runs SLOWER as the board gets hotter (the CPU still throttles at
+# 80 C). While the choice is 12v, a7a-fan.service (at boot and at shutdown) and the board-tools package's file trigger
+# (when a kernel package is installed) give a tree that a new kernel brings the 12v values. In 12v mode hwmon's pwm1
+# runs backwards too, and pwm-fan's own pwm1 -> state lookup assumes rising levels: set the fan through the curve.
+FAN_CONF=/etc/a7a/fan
+FAN_NODE=/pwm-fan
+FAN_5V="0 102 153 204 255"; FAN_5V_NS=25000
+FAN_12V="255 153 102 51 1"; FAN_12V_NS=40000
+# the standard image's trees (tools/standard-dtb.py) and the kernels from before the curve have Radxa's fan: these
+# levels and one trip, at which the fan ramps to full; `fan 5v` gives such a tree these levels back
+FAN_RADXA="0 18 102 170 255"
+fan_has_curve() { { fdtget -l "$1" /thermal-zones/cpub_thermal_zone/trips; fdtget -l "$1" /thermal-zones/cpub-thermal/trips; } 2> /dev/null | grep -q '^fan-'; }
+
+fan_mode_levels() {   # cooling-levels -> 5v | 12v | words for any other
+  case "$1" in
+    "$FAN_5V") echo 5v ;;
+    "$FAN_12V") echo 12v ;;
+    "$FAN_RADXA") echo "5v (Radxa's fan: one trip, then a ramp to full; the standard tree, or a kernel from before the curve)" ;;
+    "") echo "no-fan (no fan node)" ;;
+    *) echo "unknown (levels $1)" ;;
+  esac
+}
+fan_tree_levels() { fdtget -t u "$1" "$FAN_NODE" cooling-levels 2> /dev/null || true; }
+fan_running_levels() {
+  local f=/sys/firmware/devicetree/base${FAN_NODE}/cooling-levels
+  [ -r "$f" ] && od -An -tu4 --endian=big "$f" | xargs || true
+}
+fan_chosen() { if [ "$(cat "$FAN_CONF" 2> /dev/null)" = 12v ]; then echo 12v; else echo 5v; fi; }
+
+fan_make() {   # <tree> <5v|12v> <out>: the tree with the fan node's levels and PWM period for that wiring, nothing else
+  local f=$1 out=$3 lv ns pw a b
+  if [ "$2" = 12v ]; then lv=$FAN_12V; ns=$FAN_12V_NS; elif fan_has_curve "$f"; then lv=$FAN_5V; ns=$FAN_5V_NS; else lv=$FAN_RADXA; ns=$FAN_5V_NS; fi
+  read -r -a pw <<< "$(fdtget -t u "$f" "$FAN_NODE" pwms 2> /dev/null)"
+  { [ "${#pw[@]}" = 4 ] && [ "${pw[1]}" = 7 ]; } || { echo "  $f: the fan's pwms is not <&s_pwm0 7 period flags>"; return 1; }
+  # shellcheck disable=SC2086
+  cp "$f" "$out" && fdtput -t u "$out" "$FAN_NODE" cooling-levels $lv \
+    && fdtput -t u "$out" "$FAN_NODE" pwms "${pw[0]}" 7 "$ns" "${pw[3]}" \
+    && [ "$(fan_tree_levels "$out")" = "$lv" ] && [ "$(fdtget -t u "$out" "$FAN_NODE" pwms)" = "${pw[0]} 7 $ns ${pw[3]}" ] \
+    && a=$(dtc -q -I dtb -O dts "$f" 2> /dev/null) && b=$(dtc -q -I dtb -O dts "$out" 2> /dev/null) && [ -n "$a" ] && [ -n "$b" ] \
+    && [ -z "$(diff <(echo "$a") <(echo "$b") | grep '^[<>]' | grep -v '^[<>][[:space:]]*\(cooling-levels\|pwms\) = ')" ] \
+    || { echo "  $f: could not be rewritten, or more than the fan would have changed"; return 1; }
+}
+
+fan_apply() {   # <5v|12v> [--partial]: every tree of the board, and every tree the codec switch keeps to put back
+  # (/var/lib/a7a/codec: `codec ac101b` would otherwise bring the other wiring back), set for that wiring. All or
+  # nothing: every rewritten tree is made and checked before the first is written; --partial (the service and the
+  # package trigger) writes the ones that could be made. 1 when a tree could not be set.
+  local f m bad=0 tmp pairs=() k trees
+  { command -v fdtput && command -v dtc; } > /dev/null || { echo "fan: fdtput and dtc are needed (package dtc)"; return 1; }
+  trees=$(codec_trees)
+  [ -n "$trees" ] || { echo "fan: no device tree of the board under /usr/lib/linux-image-*"; return 1; }
+  for f in $trees "$CODEC_KEEP"/*.dtb; do
+    [ -f "$f" ] || continue
+    m=$(fan_mode_levels "$(fan_tree_levels "$f")")
+    case "$1:$m" in
+      12v:12v|5v:5v*|5v:no-fan*) ;;
+      12v:5v*|5v:12v)
+        tmp=$(mktemp) || return 1
+        if fan_make "$f" "$1" "$tmp"; then pairs+=("$tmp" "$f"); else rm -f "$tmp"; bad=1; fi ;;
+      *) echo "  $f: fan $m: not one this tool knows"; bad=1 ;;
+    esac
+  done
+  if [ "$bad" = 1 ] && [ "${2:-}" != --partial ]; then
+    echo "  nothing was changed"
+    for ((k = 0; k < ${#pairs[@]}; k += 2)); do rm -f "${pairs[k]}"; done
+    return 1
+  fi
+  for ((k = 0; k < ${#pairs[@]}; k += 2)); do
+    if codec_put "${pairs[k]}" "${pairs[k+1]}"; then echo "  ${pairs[k+1]}: $1"; else echo "  ${pairs[k+1]}: could not be written"; bad=1; fi
+    rm -f "${pairs[k]}"
+  done
+  codec_root sync
+  return $bad
+}
+
+fan_line() {   # the fan now, in one line: the wiring of the running tree, the curve's step and speed, the temps
+  local c cd='' st max run lv pct z n temps=''
+  for c in /sys/class/thermal/cooling_device*; do [ "$(cat "$c/type" 2> /dev/null)" = pwm-fan ] && { cd=$c; break; }; done
+  [ -n "$cd" ] || { echo "no fan driver (pwm-fan) running"; return 0; }
+  read -r -a lv <<< "$(fan_running_levels)"
+  run=$(fan_mode_levels "${lv[*]}"); run=${run%% *}
+  st=$(cat "$cd/cur_state" 2> /dev/null || echo 0); max=$(cat "$cd/max_state" 2> /dev/null || echo 0)
+  if [ -z "${lv[$st]:-}" ]; then pct="?"
+  elif [ "$run" = 12v ]; then
+    pct=$(( ((255 - lv[st]) * 100 + 127) / 255 )); [ "$pct" = 0 ] && pct="the fan's slowest" || pct="$pct %"
+  else
+    pct=$(( (lv[st] * 100 + 127) / 255 )); [ "$pct" = 0 ] && pct=off || pct="$pct %"
+  fi
+  for z in /sys/class/thermal/thermal_zone*; do
+    # the vendor kernel names the zones cpul_thermal_zone ..., Linux 7.x cpul-thermal ...
+    case "$(cat "$z/type" 2> /dev/null)" in cpul_thermal_zone|cpul-thermal) n=A55 ;; cpub_thermal_zone|cpub-thermal) n=A76 ;; gpu_thermal_zone|gpu-thermal) n=GPU ;; *) continue ;; esac
+    temps="$temps${temps:+, }$n $(( $(cat "$z/temp" 2> /dev/null || echo 0) / 1000 ))°C"
+  done
+  echo "$run wiring, step $st/$max = $pct  (now $temps)"
+}
+
+fan_status() {
+  local f run chosen
+  chosen=$(fan_chosen); run=$(fan_mode_levels "$(fan_running_levels)")
+  if [ "$chosen" = 12v ]; then echo "fan: chosen 12v (a 4-pin 12 V fan on a booster, its PWM wire on the fan plug's - pin)"
+  else echo "fan: chosen 5v (a fan on the board's fan plug, the packages' setting)"; fi
+  echo "  running device tree: $run"
+  for f in $(codec_trees); do echo "  $f: $(fan_mode_levels "$(fan_tree_levels "$f")")"; done
+  [ "${run%% *}" = "$chosen" ] || echo "  the running tree is not the chosen one: REBOOT to apply"
+  echo "  now: $(fan_line)"
+  local trip=/sys/firmware/devicetree/base/thermal-zones/cpub_thermal_zone/trips/fan-55
+  [ -d "$trip" ] || trip=/sys/firmware/devicetree/base/thermal-zones/cpub-thermal/trips/fan-55
+  if [ -d "$trip" ]; then
+    local gap; gap=$(od -An -tu4 --endian=big "$trip/hysteresis" 2> /dev/null | tr -d ' ')
+    echo "  curve: below 45°C $( [ "${run%% *}" = 12v ] && echo "the fan's slowest" || echo off), 45°C 40 %, 55°C 60 %, 65°C 80 %, 75°C 100 %${gap:+, each step off again $(( gap / 1000 ))°C lower} (the hottest of A55, A76, GPU)"
+  else
+    echo "  curve: Radxa's (this tree has no fan curve): one trip per CPU cluster, above it the fan ramps to full"
+  fi
+}
+
+fan_set() {
+  case "${1:-status}" in
+    12v)
+      fan_apply 12v || { echo "fan: stopped (above); the choice is as it was"; exit 1; }
+      codec_root mkdir -p "${FAN_CONF%/*}" && echo 12v | codec_root tee "$FAN_CONF" > /dev/null || { echo "fan: $FAN_CONF could not be written"; exit 1; }
+      codec_root systemctl enable a7a-fan.service > /dev/null 2>&1 || echo "  (a7a-fan.service could not be enabled: after a kernel update run 'a7a-clock fan 12v' again)"
+      echo "fan -> 12v (a 4-pin fan) in every device tree. REBOOT to apply ('a7a-clock fan 5v' puts it back)."
+      echo "  wiring: fan +12 V to the booster's +; fan ground to the booster's - AND a ground pin of the 40-pin header;"
+      echo "  the fan's PWM wire to the - pin of the board's fan plug; nothing on the plug's + pin."
+      echo "  A fan wired to the plug's + and - runs SLOWER as the board gets hotter in this mode." ;;
+    5v)
+      fan_apply 5v || { echo "fan: not every tree could be put back (above): the choice stays as it was, run it again"; exit 1; }
+      codec_root rm -f "$FAN_CONF"
+      codec_root systemctl disable a7a-fan.service > /dev/null 2>&1 || true
+      echo "fan -> 5v (a fan on the board's fan plug, the packages' setting) in every device tree. REBOOT to apply." ;;
+    reapply)   # a7a-fan.service (boot, shutdown) and the package's file trigger: a tree that a new kernel brought
+      [ "$(fan_chosen)" = 12v ] || exit 0
+      fan_apply 12v --partial || { echo "fan: a device tree could not be given the 12v fan (above)"; exit 1; }
+      exit 0 ;;
+    status) fan_status ;;
+    *) echo "usage: a7a-clock fan 5v|12v|status"; exit 1 ;;
+  esac
+}
+
+# Extreme CPU steps (2026-12-06), past the tested tops: A76 2678 MHz @ 1460 mV (30 minutes of 7-Zip on its own, but
+# 75 C within 151 s with the whole chip loaded), A55 2236 @ 1340 mV (never tried) and 2288 @ 1460 mV (7-Zip errors
+# within 5 minutes; all 2026-12-05). `cpu-extreme trees add` puts them into the oc device trees as turbo operating
+# points (a copy of the table's top point each, every speed bin's non-zero voltage raised: only vf0400, this board's,
+# was measured; `turbo-mode`), which cpufreq-dt keeps out of the tables until its boost switch
+# (/sys/devices/system/cpu/cpufreq/boost) is on: every start and every profile run at the tested tops. One cost while
+# they are in a tree: the CPU cooling states count them, so throttling under heat starts one (A76) or two (A55)
+# thermal polls later (cpufreq_cooling maps its first states to them); `trees remove` takes them out. `cpu-extreme on --force` turns boost on until the next restart or the next profile, and lifts
+# patch 0007's PLL limits to 2678 (A76) and 2288 (A55: without it Allwinner's multiplier 84 holds it at 2184, found on
+# the board); off puts the device tree's limits back (0, Allwinner's, where the tree names none). The steps are then
+# picked by hand (cpumax, the panel's caps): turning boost on or off makes the kernel set each cap to the new top, so
+# the caps are put back as they were (off: at most the tested top). A kernel package installed later brings trees
+# without them: `trees add` again.
+BOOST=/sys/devices/system/cpu/cpufreq/boost
+CPUPLL_B=/sys/module/ccu_sun60iw2_cpupll/parameters/cpu_b_max_mhz
+CPUPLL_L=/sys/module/ccu_sun60iw2_cpupll/parameters/cpu_l_max_mhz
+XTREME="cluster1:2600:2678:1460000 cluster0:2184:2236:1340000 cluster0:2184:2288:1460000"
+xtreme_dts() {   # state <dts> -> plain | extreme | none | partial;  add|remove <dts in> <dts out>: exit 1 on a layout it does not know
+  python3 -I - "$XTREME" "$@" <<'PY'
+import re, sys
+spec, op, src = sys.argv[1].split(), sys.argv[2], sys.argv[3]
+s = open(src).read()
+def table(s, cl):
+    a = s.find("\n\t%s-opp-table {\n" % cl)
+    if a < 0:
+        return None
+    return a, s.index("\n\t};\n", a)
+def node(t, mhz):
+    # a point at two tabs, up to its own closing brace at two tabs (the table's last one ends the slice)
+    i = t.find("\n\t\topp@%d000000 {\n" % mhz)
+    return None if i < 0 else (i, t.index("\n\t\t};", i) + len("\n\t\t};"))
+def state(s):
+    have = []
+    for item in spec:
+        cl, old, new, uv = item.split(":")
+        ab = table(s, cl)
+        if ab is None or node(s[ab[0]:ab[1]], int(old)) is None:
+            return "none"
+        t = s[ab[0]:ab[1]]
+        n = node(t, int(new))
+        if n is None:
+            have.append(False)
+        elif "turbo-mode;" in t[n[0]:n[1]]:
+            have.append(True)
+        else:
+            return "partial"          # a point at that rate that is not ours
+    return "extreme" if all(have) else "plain" if not any(have) else "partial"
+if op == "state":
+    try:
+        print(state(s))
+    except ValueError:
+        print("partial")
+    sys.exit(0)
+out = sys.argv[4]
+want = {"add": "plain", "remove": "extreme"}[op]
+if state(s) != want:
+    sys.exit(1)
+for item in spec:
+    cl, old, new, uv = item.split(":")
+    a, b = table(s, cl)
+    t = s[a:b]
+    if op == "add":
+        i, j = node(t, int(old))
+        n = t[i:j].replace("opp@%d000000 {" % int(old), "opp@%d000000 {" % int(new))
+        n, k = re.subn(r"opp-hz = <0x00 0x[0-9a-f]+>;", "opp-hz = <0x00 0x%x>;" % (int(new) * 1000000), n)
+        if k != 1:
+            sys.exit(1)
+        # every speed bin's voltage the top point has (0: the bin does not run it) raised to the extreme one
+        n = re.sub(r"(opp-microvolt-26m-vf0\d0\d = <)(0x[0-9a-f]+)(>;)",
+                   lambda m: m.group(1) + (m.group(2) if int(m.group(2), 16) == 0 else "0x%x" % int(uv)) + m.group(3), n)
+        n = n[:n.rindex("\n\t\t};")] + "\n\t\t\tturbo-mode;\n\t\t};"
+        t = t + "\n" + n
+    else:
+        i, j = node(t, int(new))
+        t = t[:i] + t[j:]
+        t = re.sub(r"\n\n(\n\t\topp@)", r"\n\1", t)
+        t = t.rstrip("\n")
+    s = s[:a] + t + s[b:]
+open(out, "w").write(s)
+if state(s) != {"add": "extreme", "remove": "plain"}[op]:
+    sys.exit(1)
+PY
+}
+xtreme_tree() { local d; d=$(dtc -q -I dtb -O dts "$1" 2> /dev/null) || { echo none; return 0; }; xtreme_dts state <(echo "$d"); }
+xtreme_make() {   # <tree> <add|remove> <out>: the tree with the extreme points added or removed, nothing else
+  local f=$1 out=$3 a b t
+  t=$(mktemp) || return 1
+  a=$(dtc -q -I dtb -O dts "$f" 2> /dev/null) && xtreme_dts "$2" <(echo "$a") "$t" \
+    && dtc -q -I dts -O dtb -o "$out" "$t" 2> /dev/null && b=$(dtc -q -I dtb -O dts "$out" 2> /dev/null) && [ -n "$b" ] \
+    && if [ "$2" = add ]; then [ -z "$(diff <(echo "$a") <(echo "$b") | grep '^<')" ]; else [ -z "$(diff <(echo "$a") <(echo "$b") | grep '^>')" ]; fi \
+    && [ "$(xtreme_dts state <(echo "$b"))" = "$( [ "$2" = add ] && echo extreme || echo plain)" ] \
+    || { rm -f "$t"; echo "  $f: could not be rewritten, or more than the extreme points would have changed"; return 1; }
+  rm -f "$t"
+}
+xtreme_apply() {   # add|remove: every oc tree of the board and every tree the codec switch keeps; all or nothing
+  local f m bad=0 tmp pairs=() k oc=0
+  { command -v dtc; } > /dev/null || { echo "cpu-extreme: dtc is needed (package dtc)"; return 1; }
+  for f in $(codec_trees) "$CODEC_KEEP"/*.dtb; do
+    [ -f "$f" ] || continue
+    m=$(xtreme_tree "$f")
+    case "$f:$m" in "$CODEC_KEEP"/*|*:none) ;; *) oc=$((oc + 1)) ;; esac
+    case "$1:$m" in
+      add:extreme|remove:plain|*:none) ;;
+      add:plain|remove:extreme)
+        tmp=$(mktemp) || return 1
+        if xtreme_make "$f" "$1" "$tmp"; then pairs+=("$tmp" "$f"); else rm -f "$tmp"; bad=1; fi ;;
+      *) echo "  $f: its CPU tables have a point at an extreme rate that is not this tool's"; bad=1 ;;
+    esac
+  done
+  [ "$1" = remove ] || [ "$oc" -gt 0 ] || { echo "  no device tree of the board has the oc CPU tables (A76 to 2600, A55 to 2184)"; bad=1; }
+  if [ "$bad" = 1 ]; then
+    echo "  nothing was changed"
+    for ((k = 0; k < ${#pairs[@]}; k += 2)); do rm -f "${pairs[k]}"; done
+    return 1
+  fi
+  for ((k = 0; k < ${#pairs[@]}; k += 2)); do
+    if codec_put "${pairs[k]}" "${pairs[k+1]}"; then echo "  ${pairs[k+1]}: extreme steps $( [ "$1" = add ] && echo added || echo removed)"; else echo "  ${pairs[k+1]}: could not be written"; bad=1; fi
+    rm -f "${pairs[k]}"
+  done
+  codec_root sync
+  return $bad
+}
+xtreme_steps() { cat "$1/scaling_boost_frequencies" 2> /dev/null | awk '{for (i = 1; i <= NF; i++) printf "%s%d", (i > 1 ? "/" : ""), $i / 1000}'; }
+xtreme_running() { [ -e "$BOOST" ] && [ -n "$(xtreme_steps "$POL6")$(xtreme_steps "$POL0")" ]; }
+xtreme_on_now() { [ "$(cat "$BOOST" 2> /dev/null)" = 1 ]; }
+xtreme_pll_back() {   # both PLL limits back to the running device tree's (0: Allwinner's, where it names none)
+  local c dt
+  for c in b l; do
+    dt=$(od -An -tu4 --endian=big "/proc/device-tree/soc@3000000/cpupll_ccu@8870000/a7a,cpu-$c-max-mhz" 2> /dev/null | tr -d ' ' || true)
+    if [ "$c" = b ]; then [ ! -e "$CPUPLL_B" ] || echo "${dt:-0}" | sudo tee "$CPUPLL_B" > /dev/null
+    else [ ! -e "$CPUPLL_L" ] || echo "${dt:-0}" | sudo tee "$CPUPLL_L" > /dev/null; fi
+  done
+  return 0
+}
+xtreme_boost() {   # 0|1: boost off or on, the caps as they were (the kernel sets each to the new top), at most the top
+  local c0 c6 t0 t6
+  c0=$(cat "$POL0/scaling_max_freq"); c6=$(cat "$POL6/scaling_max_freq")
+  echo "$1" | sudo tee "$BOOST" > /dev/null
+  t0=$(cpu_top "$POL0"); t6=$(cpu_top "$POL6")
+  [ "$c0" -le "$t0" ] || c0=$t0; [ "$c6" -le "$t6" ] || c6=$t6
+  echo "$c0" | sudo tee "$POL0/scaling_max_freq" > /dev/null
+  echo "$c6" | sudo tee "$POL6/scaling_max_freq" > /dev/null
+}
+xtreme_off() {   # the profiles and `cpu-extreme off`: boost off (the caps above the tested tops come down with it)
+  if xtreme_on_now; then xtreme_boost 0; xtreme_pll_back; fi
+  return 0
+}
+cpu_steps() { cat "$1/scaling_available_frequencies" 2> /dev/null; if xtreme_on_now; then cat "$1/scaling_boost_frequencies" 2> /dev/null; fi; }
+# a cluster's top now: its steps' highest (the extreme ones only while on). Not cpuinfo_max_freq: once boost was on,
+# this kernel never lowers it again (freq_table.c keeps a cpuinfo.max_freq above the table's), found on the board
+cpu_top() { cpu_steps "$1" | tr ' ' '\n' | grep . | sort -n | tail -1; }
+cpu_tested_top() { tr ' ' '\n' < "$1/scaling_available_frequencies" | grep . | sort -n | tail -1; }
+xtreme_names() {   # the boost steps of this start, "A76 2678, A55 2236/2288" (a cluster without any left out)
+  local b l
+  b=$(xtreme_steps "$POL6"); l=$(xtreme_steps "$POL0")
+  echo "${b:+A76 $b}${b:+${l:+, }}${l:+A55 $l}"
+}
+xtreme_line() {   # the extreme steps now, in one line
+  if ! xtreme_running && [ -n "$MAINLINE" ]; then echo "none in this start's device tree (Linux $(kver); 'cpu-extreme trees add' is for the vendor kernel's trees)"
+  elif ! xtreme_running; then echo "not in this start's device tree ('a7a-clock cpu-extreme trees add', then restart)"
+  elif xtreme_on_now; then echo "ON until the next restart or profile: $(xtreme_names) MHz can be picked as caps (past the tested limit)"
+  else echo "off (in the device tree: $(xtreme_names) MHz; 'a7a-clock cpu-extreme on --force')"; fi
+}
+cpu_extreme() {
+  case "${1:-status}" in
+    status)
+      echo "CPU extreme steps: $(xtreme_line)"
+      local f; for f in $(codec_trees); do
+        case "$(xtreme_tree "$f")" in extreme) echo "  ${f%/allwinner/*}: in the tree" ;; plain) echo "  ${f%/allwinner/*}: not in the tree" ;; esac
+      done ;;
+    on)
+      xtreme_running || { echo "CPU extreme steps: not in this start's device tree: 'a7a-clock cpu-extreme trees add', then restart"; exit 1; }
+      if [ "${2:-}" != --force ] && [ -n "$MAINLINE" ]; then
+        echo "CPU extreme steps not turned on: Linux $(kver)'s tree has boost steps ($(xtreme_names) MHz) past the tested limit with the whole chip loaded: with the A76 at 2600 a program crashed within minutes, on 7.3 at 12 and 18.7 min (2026-12-05). 'a7a-clock cpu-extreme on --force' turns it on anyway."
+        exit 1
+      fi
+      if [ "${2:-}" != --force ]; then
+        echo "CPU extreme steps not turned on: they are past the tested limit: A76 2678 MHz @ 1460 mV ran 30 minutes on its own but reached 75 C within 151 s with the whole chip loaded, A55 2288 @ 1460 mV gave 7-Zip errors within 5 minutes, 2236 @ 1340 mV was never tried (2026-12-05). 'a7a-clock cpu-extreme on --force' turns them on anyway."
+        exit 1
+      fi
+      # boost first, the caps put back, the PLL limits last: the moment the kernel sets each cap to the new top runs
+      # no faster than the limits as they were
+      xtreme_boost 1
+      [ ! -e "$CPUPLL_B" ] || echo 2678 | sudo tee "$CPUPLL_B" > /dev/null
+      [ ! -e "$CPUPLL_L" ] || echo 2288 | sudo tee "$CPUPLL_L" > /dev/null
+      echo "CPU extreme steps ON until the next restart or profile: $(xtreme_names) MHz can be picked as caps ('a7a-clock cpumax <little> <big>', the panel's CPU caps); the caps stay where they are. If the board stops answering, restart it." ;;
+    off)
+      xtreme_off
+      echo "CPU extreme steps off: caps at most $(( $(cat "$POL0/scaling_max_freq") / 1000 ))/$(( $(cat "$POL6/scaling_max_freq") / 1000 )) MHz (the tested tops)" ;;
+    trees)
+      case "${2:-}" in
+        add) xtreme_apply add || { echo "cpu-extreme: stopped (above)"; exit 1; }
+             echo "CPU extreme steps added to every oc device tree, off until 'a7a-clock cpu-extreme on --force'.$(xtreme_running || echo " REBOOT to apply.")"
+             echo "  While they are in the trees, throttling under heat starts a thermal poll or two later ('a7a-clock cpu-extreme trees remove' takes them out)." ;;
+        remove) xtreme_off; xtreme_apply remove || { echo "cpu-extreme: stopped (above)"; exit 1; }
+             echo "CPU extreme steps removed from every device tree.$(xtreme_running && echo " REBOOT to apply.")" ;;
+        *) echo "usage: a7a-clock cpu-extreme trees add|remove"; exit 1 ;;
+      esac ;;
+    *) echo "usage: a7a-clock cpu-extreme on [--force]|off|status|trees add|remove"; exit 1 ;;
+  esac
+}
+
+# The memory clock the boot firmware trains at power-on (2026-12-06): boot0 ("eGON.BT0", sector 256 of the SD card,
+# its copy at 2064, 480 sectors each on this card) carries it as a 16-bit MHz value at byte 1140 under its checksum
+# (tools/boot0-check.py). 2136 MHz is the oc image's; 2160 and 2184 booted on 2026-12-05, and at 2184 the GPU locked
+# up in a game minutes later. `ram-boot 2160|2184 --force` rewrites the FIRST copy only (the clock and the checksum;
+# the copy at 2064 stays 2136), the stored training results (bootpara, sectors 24496-24503) emptied first so the next
+# start trains at the new clock. The boot area as it was (16 MiB: both copies and bootpara) is kept once in
+# RAMBOOT_KEEP, written beside and checked (its size, both copies valid at 2136) before it takes the name, and checked
+# again before each use; `ram-boot 2136` puts exactly that back (bootpara emptied, boot0, then the kept bootpara), also
+# over a damaged copy at 256. Every write is read back past the page cache. Only on a system started from that card,
+# with the copy at 2064 valid at 2136.
+RAMBOOT_DEV=/dev/mmcblk0
+RAMBOOT_KEEP=/var/lib/a7a/boot-area-before-ram.img
+RAMBOOT_AREA=32768
+ramboot_py() {   # read <file> -> "<clock at 256 or -> <clock at 2064 or ->"; make <src> <MHz> <out>: the boot0 at 256
+                 # with that clock and its checksum, as <out> (its whole length); one <file>: the clock of a boot0 at
+                 # its start; sectors <file>: the sectors of the boot0 at 256. Exit 1 on one it does not know.
+                 # (Files only, no <(...): sudo closes every descriptor but 0-2.)
+  sudo python3 -I - "$@" <<'PY'
+import struct, sys
+MAGIC, STAMP = b"eGON.BT0", 0x5F0A6C39
+def boot0(f, sector):
+    f.seek(sector * 512)
+    b = f.read(0x100000)
+    if b[4:12] != MAGIC:
+        return None
+    stored, length = struct.unpack("<II", b[12:20])
+    if length == 0 or length % 4 or length > len(b) or length < 2 * 512 + 118:
+        return None
+    body = bytearray(b[:length])
+    body[12:16] = struct.pack("<I", STAMP)
+    if sum(struct.unpack("<%dI" % (length // 4), bytes(body))) & 0xFFFFFFFF != stored:
+        return None
+    return bytearray(b[:length])
+op, src = sys.argv[1], sys.argv[2]
+clock = lambda b: str(struct.unpack("<H", b[1140:1142])[0]) if b else "-"
+with open(src, "rb") as f:
+    if op == "read":
+        print(clock(boot0(f, 256)), clock(boot0(f, 2064)))
+        sys.exit(0)
+    b = boot0(f, 0 if op == "one" else 256)
+if b is None:
+    sys.exit(1)
+if op == "one":
+    print(clock(b))
+    sys.exit(0)
+if op == "sectors":
+    print((len(b) + 511) // 512)
+    sys.exit(0)
+b[1140:1142] = struct.pack("<H", int(sys.argv[3]))
+b[12:16] = struct.pack("<I", STAMP)
+b[12:16] = struct.pack("<I", sum(struct.unpack("<%dI" % (len(b) // 4), bytes(b))) & 0xFFFFFFFF)
+open(sys.argv[4], "wb").write(b)
+PY
+}
+ramboot_on_card() { findmnt -n -o SOURCE / 2> /dev/null | grep -q "^${RAMBOOT_DEV}p"; }
+ramboot_get() {   # <skip> <count> <out>: sectors of the card into a root-owned file, past the page cache where it can
+  sudo dd if="$RAMBOOT_DEV" of="$3" bs=512 skip="$1" count="$2" iflag=direct status=none 2> /dev/null \
+    || sudo dd if="$RAMBOOT_DEV" of="$3" bs=512 skip="$1" count="$2" status=none
+}
+ramboot_now() {   # "<clock at 256> <clock at 2064>", - for a copy that does not check, "none none": the card unreadable
+  local t r
+  t=$(sudo mktemp) || { echo "none none"; return 0; }
+  if ramboot_get 0 2600 "$t" 2> /dev/null; then r=$(ramboot_py read "$t" 2> /dev/null || echo "none none"); else r="none none"; fi
+  sudo rm -f "$t"; echo "$r"
+}
+ramboot_keep_ok() {   # the kept boot area: its whole 16 MiB, both copies valid at 2136
+  sudo test -f "$1" && [ "$(sudo stat -c %s "$1")" = $((RAMBOOT_AREA * 512)) ] && [ "$(ramboot_py read "$1" 2> /dev/null)" = "2136 2136" ]
+}
+ramboot_same() {   # <skip> <count>: those sectors of the card are the kept image's (read past the page cache)
+  local t k ok=1
+  t=$(sudo mktemp) && k=$(sudo mktemp) || return 1
+  ramboot_get "$1" "$2" "$t" && sudo dd if="$RAMBOOT_KEEP" of="$k" bs=512 skip="$1" count="$2" status=none && sudo cmp -s "$t" "$k" && ok=0
+  sudo rm -f "$t" "$k"; return $ok
+}
+ramboot_help() {   # <sectors of boot0>: how to put the kept firmware back from another computer
+  echo "  Before restarting, copy $RAMBOOT_KEEP to another computer or a USB stick (it is on this card). If the board does not start, put the card in that computer (as /dev/sdX, say) and write the firmware back:"
+  echo "    sudo dd if=boot-area-before-ram.img of=/dev/sdX bs=512 skip=256 seek=256 count=$1 conv=notrunc,fsync"
+  echo "    sudo dd if=boot-area-before-ram.img of=/dev/sdX bs=512 skip=24496 seek=24496 count=8 conv=notrunc,fsync"
+}
+ram_boot() {
+  local now copy t n
+  read -r now copy <<< "$(ramboot_now)"
+  case "${1:-status}" in
+    status)
+      case "$now" in
+        none) echo "memory at power-on: the boot firmware cannot be read (needs root, and the SD card it starts from)" ;;
+        -) echo "memory at power-on: the boot0 at sector 256 does not check (damaged?)$( ramboot_keep_ok "$RAMBOOT_KEEP" && echo ": 'a7a-clock ram-boot 2136' writes the kept one back"); its copy at sector 2064: $copy MHz" ;;
+        *) echo "memory at power-on: the boot firmware trains it at $now MHz$( [ "$now" = 2136 ] || echo " (past the tested limit: 'a7a-clock ram-boot 2136' puts the 2136 firmware back)")$( [ "$copy" != "$now" ] && echo "; its copy at sector 2064: $copy MHz")" ;;
+      esac ;;
+    2136|2160|2184)
+      ramboot_on_card || { echo "ram-boot: this system did not start from $RAMBOOT_DEV: its boot firmware is not touched"; exit 1; }
+      [ "$copy" = 2136 ] || { echo "ram-boot: the boot firmware is not one this tool knows (boot0 at 256: $now MHz, its copy at 2064: $copy MHz; the copy must be valid at 2136): not touched"; exit 1; }
+      if [ "$1" = "$now" ]; then echo "memory at power-on: already $now MHz: nothing written"; return 0; fi
+      if [ "$1" = 2136 ]; then
+        ramboot_keep_ok "$RAMBOOT_KEEP" || { echo "ram-boot: $RAMBOOT_KEEP (the boot area as it was) is missing or does not check: not touched"; exit 1; }
+        n=$(ramboot_py sectors "$RAMBOOT_KEEP")
+        # the training results first: a clock with results stored for another one is never left behind
+        sudo dd if=/dev/zero of="$RAMBOOT_DEV" bs=512 seek=24496 count=8 conv=notrunc,fsync status=none \
+          || { echo "ram-boot: the training results could not be emptied: nothing else written; run it again"; exit 1; }
+        sudo dd if="$RAMBOOT_KEEP" of="$RAMBOOT_DEV" bs=512 skip=256 seek=256 count="$n" conv=notrunc,fsync status=none \
+          || { echo "ram-boot: the boot firmware could not be written: do not restart; run 'a7a-clock ram-boot 2136' again"; exit 1; }
+        sudo dd if="$RAMBOOT_KEEP" of="$RAMBOOT_DEV" bs=512 skip=24496 seek=24496 count=8 conv=notrunc,fsync status=none \
+          || echo "ram-boot: the kept training results could not be written back: the next start trains again (slower, once)"
+        sync
+        if ramboot_same 256 "$n" && ramboot_same 24496 8; then
+          echo "memory at power-on -> 2136 MHz: the boot firmware and its training results as they were before the first ram-boot. RESTART to apply."
+        elif ramboot_same 256 "$n"; then echo "memory at power-on -> 2136 MHz (the training results were not put back: the next start trains again). RESTART to apply."
+        else echo "ram-boot: the boot firmware read back differs from $RAMBOOT_KEEP: do not restart; run 'a7a-clock ram-boot 2136' again"; exit 1; fi
+        return 0
+      fi
+      [ "$now" != - ] || { echo "ram-boot: the boot0 at sector 256 does not check: 'a7a-clock ram-boot 2136' first"; exit 1; }
+      if [ "${2:-}" != --force ]; then
+        echo "memory at power-on not changed: $1 MHz is past the tested limit: 2160 and 2184 started, and at 2184 the GPU locked up in a game minutes later (2026-12-05). If the board does not start, the boot firmware has to be written back from another computer (the command says how). 'a7a-clock ram-boot $1 --force' writes it anyway."
+        exit 1
+      fi
+      if ! ramboot_keep_ok "$RAMBOOT_KEEP"; then
+        # kept only from the card as the oc image has it; a short or damaged one (a full disk, Ctrl-C) is made again
+        [ "$now" = 2136 ] || { echo "ram-boot: no good $RAMBOOT_KEEP, and the boot firmware is not the 2136 one to keep: not touched"; exit 1; }
+        sudo mkdir -p "${RAMBOOT_KEEP%/*}" && sudo rm -f "$RAMBOOT_KEEP.new" \
+          && ramboot_get 0 "$RAMBOOT_AREA" "$RAMBOOT_KEEP.new" && ramboot_keep_ok "$RAMBOOT_KEEP.new" && sudo sync "$RAMBOOT_KEEP.new" \
+          && sudo mv -f "$RAMBOOT_KEEP.new" "$RAMBOOT_KEEP" && ramboot_keep_ok "$RAMBOOT_KEEP" \
+          || { sudo rm -f "$RAMBOOT_KEEP.new"; echo "ram-boot: the boot area could not be kept in $RAMBOOT_KEEP (disk full?): not touched"; exit 1; }
+      fi
+      # made from the kept (original) firmware, into root's own temporary file: root may not write one of radxa's in
+      # /tmp (fs.protected_regular, found on the board)
+      t=$(sudo mktemp) || exit 1
+      ramboot_py make "$RAMBOOT_KEEP" "$1" "$t" && [ "$(ramboot_py one "$t")" = "$1" ] \
+        || { sudo rm -f "$t"; echo "ram-boot: the new boot firmware could not be made or does not check: not touched"; exit 1; }
+      n=$(( ($(sudo stat -c %s "$t") + 511) / 512 ))
+      sudo dd if=/dev/zero of="$RAMBOOT_DEV" bs=512 seek=24496 count=8 conv=notrunc,fsync status=none \
+        || { sudo rm -f "$t"; echo "ram-boot: the training results could not be emptied: nothing else written"; exit 1; }
+      sudo dd if="$t" of="$RAMBOOT_DEV" bs=512 seek=256 conv=notrunc,fsync status=none \
+        || { sudo rm -f "$t"; echo "ram-boot: the boot firmware could not be written: do not restart; run 'a7a-clock ram-boot 2136'"; exit 1; }
+      sync; sudo rm -f "$t"
+      read -r now copy <<< "$(ramboot_now)"
+      if [ "$now" = "$1" ] && [ "$copy" = 2136 ]; then
+        echo "memory at power-on -> $1 MHz (past the tested limit): the boot firmware trains it at the next start; its copy at sector 2064 stays 2136. RESTART to apply. 'a7a-clock ram-boot 2136' puts the 2136 firmware back."
+        ramboot_help "$n"
+      else echo "ram-boot: the boot firmware read back does not check (256: $now, 2064: $copy): do not restart; run 'a7a-clock ram-boot 2136'"; exit 1; fi ;;
+    *) echo "usage: a7a-clock ram-boot 2136|2160|2184 [--force]|status"; exit 1 ;;
+  esac
+}
+
 json() {   # key=value lines for a7a-panel of what only root can read: the GPU driver's state (a7a-gpu-stat, whose
             # sudo runs stay out of the journal); the panel reads the rest itself. No terminal: never waits for a password
   sudo -n /usr/local/bin/a7a-gpu-stat < /dev/null 2> /dev/null || true
@@ -644,17 +1949,24 @@ case "${1:-status}" in
   status) status ;;
   json) json ;;
   check) check ;;
-  gpu) [ -n "$2" ] || { echo "usage: a7a-clock gpu <MHz> [mV]"; exit 1; }; gpu_set "$2" "$3" ;;
-  ram) set_devfreq "$DMC" "$2" ;;
-  npu) set_devfreq "$NPU" "$2" ;;
+  gpu) [ -n "$2" ] || { echo "usage: a7a-clock gpu <MHz> [mV]"; exit 1; }
+       if [ -n "$MAINLINE" ]; then gpu_set_mainline "$2" "${3:-}"; else gpu_set "$2" "$3"; fi ;;
+  ram) if [ -n "$MAINLINE" ]; then v=$(clk_mhz pll-ddr); echo "memory not touched: Linux $(kver) has no memory clock control; the memory runs at ${v:-?} MHz, the clock the boot firmware trains at power-on ('a7a-clock ram-boot' sets that)"; exit 1; fi
+       set_devfreq "$DMC" "$2" ;;
+  npu) if [ -n "$MAINLINE" ]; then npu_set_mainline "${2:-}"; else set_devfreq "$NPU" "$2"; fi ;;
   cpu) { [[ "${2:-}" =~ ^[a-z_]+$ ]] && grep -qwF -- "$2" "$POL0/scaling_available_governors"; } || { echo "usage: a7a-clock cpu <$(tr -s ' ' '|' < "$POL0/scaling_available_governors" | sed 's/|$//')>"; exit 1; }
        for p in /sys/devices/system/cpu/cpufreq/policy*; do echo "$2" | sudo tee "$p/scaling_governor" > /dev/null; done; echo "CPU governor -> $2" ;;
   cpumax) cpumax_set "$2" "$3" ;;
-  dsu) dsu_set "$2" ;;
+  dsu) dsu_set "${2:-}" "${3:-}" ;;
+  cpu-extreme) cpu_extreme "${2:-status}" "${3:-}" ;;
+  ram-boot) ram_boot "${2:-status}" "${3:-}" ;;
   wifi) wifi_set "$2" ;;
   profile) profile_set "$2" ;;
   power) power_set "${2:-}" ;;
   codec) codec_set "${2:-status}" "${3:-}" ;;
+  fan) fan_set "${2:-status}" ;;
+  nsi) nsi_set "${2:-status}" "${3:-}" "${4:-}" ;;
+  mbus) mbus_set "${2:-status}" "${3:-}" ;;
   usb-stick)
     case "$2" in
       on)  echo 1 | sudo tee "$STICK" > /dev/null; echo "usb stick: on" ;;
@@ -681,7 +1993,7 @@ case "${1:-status}" in
     fi
     soak_errors() { sudo dmesg | grep -cE 'PVR_K.*(Fatal|Device experienced error|HWR|Reset)' || true; }
     soak_hwr() { sudo awk -F: '/HWR Event Count/ {gsub(/ /,"",$2); print $2}' /sys/kernel/debug/pvr/status 2>/dev/null | head -1; }
-    GZ=$(for z in /sys/class/thermal/thermal_zone*; do [ "$(cat $z/type 2>/dev/null)" = gpu_thermal_zone ] && echo $z; done | head -1); GZ=${GZ:-/sys/class/thermal/thermal_zone4}
+    GZ=$(for z in /sys/class/thermal/thermal_zone*; do case "$(cat $z/type 2>/dev/null)" in gpu_thermal_zone|gpu-thermal) echo $z ;; esac; done | head -1); GZ=${GZ:-/sys/class/thermal/thermal_zone4}
     E0=$(soak_errors); H0=$(soak_hwr); H0=${H0:-0}
     END=$(( $(date +%s) + MIN*60 )); RUNS=0; TMAX=0
     while [ "$(date +%s)" -lt "$END" ]; do
@@ -702,6 +2014,6 @@ case "${1:-status}" in
     rm -f "$LOG"
     echo "SOAK: $RUNS runs, new errors $DE, new hardware recoveries $DH, max gpu ${TMAX}°C"
     [ "$RUNS" -ge 1 ] || { echo "VERDICT: NOT TESTED (no run finished)"; exit 1; }
-    if [ "$DE" -gt 0 ] || [ "$DH" -gt 0 ]; then echo "VERDICT: ERRORS — raise mV or lower clock"; else echo "VERDICT: STABLE"; fi ;;
-  *) echo "usage: a7a-clock [status|check|power P|gpu MHz [mV]|ram MHz|npu MHz|cpu GOV|cpumax L B|dsu stock/dyn/dynoc/MHz|wifi 2.4/5/both|profile P|codec ac101/ac101b/status/state|usb-stick on/off|soak MIN]"; exit 1 ;;
+    if [ "$DE" -gt 0 ] || [ "$DH" -gt 0 ]; then echo "VERDICT: ERRORS — $( [ -n "$MAINLINE" ] && echo "lower the clock (a7a-clock gpu)" || echo "raise mV or lower clock")"; else echo "VERDICT: STABLE"; fi ;;
+  *) echo "usage: a7a-clock [status|check|power P|gpu MHz [mV]|ram MHz|npu MHz|cpu GOV|cpumax L B|dsu stock/dyn/dynoc/MHz|wifi 2.4/5/both|profile P|codec ac101/ac101b/status/state|fan 5v/12v/status|nsi 600/800/1068/boot/status|cpu-extreme on/off/status/trees|ram-boot 2136/2160/2184/status|mbus 400/480/600/712/1068/status|usb-stick on/off|soak MIN]"; exit 1 ;;
 esac

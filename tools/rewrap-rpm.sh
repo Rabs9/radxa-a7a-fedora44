@@ -47,10 +47,14 @@ for OLD in "$@"; do
       PAY=$R/payload; mkdir -p "$PAY/boot/dtb/allwinner" "$PAY/lib/modules" "$PAY/lib/firmware"; echo "$K" > "$PAY/kernelrelease"
       cp -a "$R/root/boot/vmlinuz-$K" "$PAY/boot/Image-$K"
       cp -a "$R/root/usr/lib/linux-image-$K"/allwinner/*.dtb "$PAY/boot/dtb/allwinner/"
+      # the standard image's tree, when the old package has one (built from 2026-12-01 on), is carried over as it is
+      if [ -d "$R/root/usr/lib/linux-image-$K-standard" ]; then
+        mkdir -p "$PAY/boot/dtb-standard/allwinner"; cp -a "$R/root/usr/lib/linux-image-$K-standard"/allwinner/*.dtb "$PAY/boot/dtb-standard/allwinner/"
+      fi
       cp -a "$R/root/usr/lib/modules/$K" "$PAY/lib/modules/"
       cp -a "$R/root/usr/lib/firmware/aic8800D80" "$PAY/lib/firmware/"
       [ ! -d "$R/root/usr/lib/firmware/powervr" ] || cp -a "$R/root/usr/lib/firmware/powervr" "$PAY/lib/firmware/"
-      A7A_PAYLOAD=$PAY A7A_RPM_BUILD=$REL A7A_OUTPUT=$R/out "$P/tools/build-rpm.sh" > "$R/build.log" 2>&1 \
+      A7A_STANDARD_FROM_PAYLOAD=1 A7A_PAYLOAD=$PAY A7A_RPM_BUILD=$REL A7A_OUTPUT=$R/out "$P/tools/build-rpm.sh" > "$R/build.log" 2>&1 \
         || { echo "$B: the build failed:"; tail -5 "$R/build.log"; rc=1; continue; } ;;
     mesa-pvr-a7a)
       T=$R/mesa-pvr-a7a-$(rpm -qp --qf '%{VERSION}' "$OLD")-$REL.tar.gz

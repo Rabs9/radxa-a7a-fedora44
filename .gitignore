@@ -14,3 +14,6 @@ registry.json
 # a signing key's backup never belongs in the repository (tools/repo-key.sh writes it outside, to ~/a7a-fedora-key-backup)
 *signing-key.asc
 *signing-key.rev
+
+# kernel build logs kept beside the bench notes (1 MB each)
+notes/bench-2026-11-27/real-clocks-build-*.log

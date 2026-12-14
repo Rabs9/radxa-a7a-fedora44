@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 
 /// The answer lengths, context sizes and memories offered (the file may say only these).
 pub const ANSWER_LENGTHS: [u32; 4] = [256, 512, 1024, 2048];
-/// 8192 is what a7a-llm served before the setting (its memory is reserved at start: about 1.2 GB per 8192 for the 4B
-/// model); 16384 needs 1.2 GB more, which a7a-llm's memory check counts.
+/// 8192 is what a7a-llm served before the setting (its memory is reserved at start: for the 4B model about 1.2 GB per
+/// 8192 in 16-bit, 0.6 GB in the 8-bit a7a-llm uses since 2026-12-07); 16384 needs that much more, which a7a-llm's
+/// memory check counts.
 pub const CONTEXTS: [u32; 3] = [4096, 8192, 16384];
 pub const MEMORIES: [u32; 6] = [1, 2, 3, 4, 6, 8];
 
@@ -252,6 +253,8 @@ pub struct Prefs {
     /// the tab's "web tools" switch
     pub web: bool,
     pub web_search: bool,
+    /// the SearXNG web search asks: empty for this board's (a7a-search, search::BOARD_URL), else an http(s) address
+    pub searxng: String,
     pub fetch_url: bool,
     pub weather: bool,
     /// exchanges remembered (a question and its answer each)
@@ -269,9 +272,20 @@ pub struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Prefs { instructions: String::new(), folders: Vec::new(), folders_error: String::new(), web: true, web_search: true,
-                fetch_url: true, weather: true, memory: 3, answer_length: 512, context: 8192, mcp: Vec::new(),
+                searxng: String::new(), fetch_url: true, weather: true, memory: 3, answer_length: 512, context: 8192, mcp: Vec::new(),
                 online: Vec::new(), ask_with: String::new() }
     }
+}
+
+/// A SearXNG address as the settings keep it: trimmed, without a trailing '/'; "" for this board's own (empty, or
+/// the board's address itself, as 127.0.0.1 or localhost); None when it is not an http(s) address.
+pub fn searxng_address(typed: &str) -> Option<String> {
+    let a = typed.trim().trim_end_matches('/');
+    if a.is_empty() || a == crate::search::BOARD_URL || a.eq_ignore_ascii_case("http://localhost:8888") {
+        return Some(String::new());
+    }
+    let rest = a.strip_prefix("http://").or_else(|| a.strip_prefix("https://"))?;
+    (!rest.is_empty() && !rest.contains(char::is_whitespace)).then(|| a.to_string())
 }
 
 /// `name` as a tool-name prefix: lower case letters, digits, '_' and '-', at most 20 (an OpenAI function name may
@@ -330,6 +344,7 @@ impl Prefs {
             folders_error,
             web: flag("web", d.web),
             web_search: flag("web_search", d.web_search),
+            searxng: searxng_address(v["searxng"].as_str().unwrap_or_default()).unwrap_or_default(),
             fetch_url: flag("fetch_url", d.fetch_url),
             weather: flag("weather", d.weather),
             memory: nearest("memory", &MEMORIES, d.memory),
@@ -345,7 +360,7 @@ impl Prefs {
     pub fn to_json(&self) -> Value {
         json!({
             "instructions": self.instructions, "folders": self.folders, "web": self.web, "web_search": self.web_search,
-            "fetch_url": self.fetch_url, "weather": self.weather, "memory": self.memory,
+            "searxng": self.searxng, "fetch_url": self.fetch_url, "weather": self.weather, "memory": self.memory,
             "answer_length": self.answer_length, "context": self.context,
             "mcp": self.mcp.iter().map(|s| json!({"name": s.name, "command": s.command, "env": s.env, "reach": s.reach.key(),
                                                    "on": s.on, "off_tools": s.off_tools})).collect::<Vec<_>>(),
@@ -434,7 +449,10 @@ impl Prefs {
     /// The page's settings as they are saved: cleaned, the folders as the page lists them (so whatever the file had
     /// that could not be used is left behind), each server's command and environment readable.
     pub fn for_save(self, instructions: String, web: bool) -> Result<Prefs, String> {
-        let p = Prefs { instructions, web, folders_error: String::new(), ..self }.cleaned();
+        // a SearXNG address that is none is said now, not dropped for the board's own without a word
+        let searxng = searxng_address(&self.searxng)
+            .ok_or_else(|| format!("the SearXNG address {:?} is not a web address (http://… or https://…)", self.searxng.trim()))?;
+        let p = Prefs { instructions, web, searxng, folders_error: String::new(), ..self }.cleaned();
         for sv in &p.mcp {
             split_command(&sv.command).and_then(|_| env_pairs(&sv.env)).map_err(|e| format!("the MCP server {}: {e}", sv.name))?;
         }
@@ -590,6 +608,28 @@ mod tests {
         assert_eq!((d.memory, d.answer_length, d.context), (3, 512, 8192)); // CHAT_MEMORY 6 messages, max_tokens 512, a7a-llm's 8192
         assert!(d.instructions.is_empty() && d.folders.is_empty() && d.mcp.is_empty());
         assert_eq!(Prefs::from_json(&json!({})), d);
+        assert_eq!(d.searxng, ""); // this board's own SearXNG (a7a-search)
+    }
+
+    #[test]
+    fn the_searxng_address() {
+        assert_eq!(searxng_address(""), Some(String::new()));
+        assert_eq!(searxng_address(" http://127.0.0.1:8888/ "), Some(String::new())); // the board's own, said in full
+        assert_eq!(searxng_address("http://localhost:8888"), Some(String::new()));
+        assert_eq!(searxng_address("http://192.0.2.10:8888/"), Some("http://192.0.2.10:8888".into()));
+        assert_eq!(searxng_address("https://search.example.org"), Some("https://search.example.org".into()));
+        for bad in ["192.0.2.10:8888", "ftp://x", "http://", "http://a b"] {
+            assert_eq!(searxng_address(bad), None, "{bad}");
+        }
+        let p = Prefs::from_json(&json!({"searxng": "http://192.0.2.10:8888/"}));
+        assert_eq!(p.searxng, "http://192.0.2.10:8888");
+        assert_eq!(Prefs::from_json(&p.to_json()), p);
+        assert_eq!(Prefs::from_json(&json!({"searxng": "not an address"})).searxng, ""); // the board's, not a broken one
+        // typed in the settings: kept as the file keeps it, or refused with a reason
+        let typed = Prefs { searxng: " http://192.0.2.10:8888/ ".into(), ..Prefs::default() };
+        assert_eq!(typed.for_save(String::new(), true).unwrap().searxng, "http://192.0.2.10:8888");
+        let typed = Prefs { searxng: "192.0.2.10:8888".into(), ..Prefs::default() };
+        assert!(typed.for_save(String::new(), true).unwrap_err().contains("not a web address"));
     }
 
     #[test]

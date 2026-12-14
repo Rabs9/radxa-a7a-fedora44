@@ -11,7 +11,13 @@ hit is reported by kind, by the number of the line in that file and by where it 
     status; where it was seen is listed for a reader.
 A hit inside a package's own file that rpm has just verified (--pristine) is that package's text, whoever else
 uses the same string: it is left out for the soft kinds and shown without counting for the others (the sample
-address 00:11:22:33:44:55 in a manual is not the owner's network card).
+address 00:11:22:33:44:55 in a manual is not the owner's network card). A clipboard string that IS the name of such
+a file, or that name without its extension, is shown without counting when every place it is in outside the packages'
+files is one that holds the names of package files: the package database, the directory of a package's file of that
+name, filesystem metadata or the journal (2026-12-10: the owner had copied the name of a zone firewalld ships). Only
+the clipboard: a password or a network's name that happens to be a file name (password.mod, a time zone's city) still
+counts, and so does a clipboard string found anywhere else, one that merely holds such a name, and any string when
+the hits are not mapped to files (no --fs-offset).
 --also STRING is not secret and is shown; found, it counts like a canary of the owner's. --note STRING is shown with
 the places it is in and never changes the exit status (traces that are known and accepted).
 The whole image file is searched, free space included, with `grep -a -F -o -b`: once for the strings that count and
@@ -34,6 +40,10 @@ import tempfile
 from collections import Counter, defaultdict
 
 BATCH = 2000
+# the kinds whose string may be a package file's name the owner copied, and where such names are kept (see above)
+PACKAGE_NAME_KINDS = {"clipboard"}
+NAME_STORES = ("/usr/lib/sysimage/rpm/",)
+NAME_PLACES = {"[filesystem metadata or unallocated space]", "[the filesystem's journal]"}
 
 
 def load(path: str):
@@ -168,6 +178,21 @@ def main(argv=None) -> int:
         """The offsets that are not inside a package's own verified file (all of them when nothing can tell)."""
         return [o for o in offs if where.get(o) not in pristine] if where and pristine else offs
 
+    # the names of the packages' own verified files, whole and without their extension, with the directories that hold
+    # a file of that name: where else a clipboard string that is such a name may be without counting
+    name_dirs = defaultdict(set)
+    for path in pristine:
+        name = os.path.basename(path).encode("utf-8", "surrogateescape")
+        stem = os.path.splitext(name)[0]
+        for n in {name, stem} - {b""}:
+            name_dirs[n].add(os.path.dirname(path))
+
+    def package_name(kind, value, out):
+        """A clipboard string that is a package file's name, seen only where package files' names are kept."""
+        if kind not in PACKAGE_NAME_KINDS or not where or value not in name_dirs:
+            return False
+        return all(where[o].startswith(NAME_STORES) or where[o] in name_dirs[value] or where[o] in NAME_PLACES for o in out)
+
     # each line: (what the report gets, what the terminal gets: no place, a place can be the owner's string itself)
     found = soft_seen = 0
     for kind, value, n in canaries:
@@ -179,6 +204,9 @@ def main(argv=None) -> int:
             if out:
                 soft_seen += 1
                 lines.append((f"seen {kind}: canary line {n}: {places(out)}", None))
+        elif out and package_name(kind, value, out):
+            lines.append((f"package name {kind}: canary line {n}: {places(out)}",
+                          f"package name {kind}: canary line {n}: {len(out)} time(s), the name of a package's own file (not counted)"))
         elif out:
             found += 1
             lines.append((f"FOUND {kind}: canary line {n}: {places(out)}", f"FOUND {kind}: canary line {n}: {len(out)} time(s)"))

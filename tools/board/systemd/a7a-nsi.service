@@ -1,0 +1,17 @@
+# a7a-clock nsi boot 800 enables this (and nsi boot 600 disables it), never a preset. At boot: a device tree that a new
+# kernel package brought gets NSI at 800 MHz from every start; when it stops at shutdown: the trees again, so a kernel
+# installed during this boot starts with it (the board-tools package's file trigger does it at the install already)
+[Unit]
+Description=a7a: NSI (interconnect) at 800 MHz from every start, in every device tree (a7a-clock nsi boot 800)
+ConditionPathExists=/etc/a7a/nsi-boot
+# a7a-codec.service and a7a-fan.service rewrite the same trees: one after the other (and stopped the other way round)
+After=local-fs.target a7a-codec.service a7a-fan.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/a7a-clock nsi reapply
+ExecStop=/usr/local/bin/a7a-clock nsi reapply
+
+[Install]
+WantedBy=multi-user.target

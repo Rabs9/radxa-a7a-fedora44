@@ -39,12 +39,12 @@ From the board, the standard image, 1024x600 screen:
 
 ## Download and first start
 
-Two images, the same system in each. They differ only in the memory clock set by the boot firmware:
+Two images, the same system in each. They differ in their clocks:
 
-| image | memory clock | for |
-|---|---|---|
-| `a7a-fedora-44-kde-<date>-standard.img.xz` | 2040 MHz | most boards: start here |
-| `a7a-fedora-44-kde-<date>-oc.img.xz` | 2136 MHz | boards that are stable at 2040 and want the last bit |
+| image | CPU | GPU | memory | for |
+|---|---|---|---|---|
+| `a7a-fedora-44-kde-<date>-standard.img.xz` | Allwinner's stock clocks: A76 2002 MHz, A55 1794 MHz | 1008 MHz | 2040 MHz | most boards: start here |
+| `a7a-fedora-44-kde-<date>-oc.img.xz` | A76 up to 2392 MHz, A55 up to 2080 MHz (Balanced, the default; [more](#clocks-and-overclocking)) | 1152 MHz | 2136 MHz | boards that are stable at 2040 and want the last bit |
 
 Each is about 1.75 GB to download and 16 GB written out. Check the download against `SHA256SUMS`, then write it to
 an SD card of 16 GB or more with balenaEtcher, Fedora Media Writer or `xzcat <image> | sudo dd of=/dev/sdX bs=4M
@@ -56,8 +56,8 @@ longer. Then:
 - **Log in as `radxa`, password `radxa`.** SSH is on with the same login: change the password with `passwd`.
 - **Connect to Wi-Fi** from the network icon in the panel at the bottom (or plug in Ethernet).
 - **Set your time zone.** The board starts on UTC: System Settings, search for "Date & Time".
-- **Open the A7A Panel** (in the menu). Its "Getting started" guide walks through voice, the board's own assistant
-  and a cloud assistant.
+- **Open the A7A Panel** (in the menu). Its "Getting started" guide walks through voice, the board's own assistant,
+  its web search and a cloud assistant.
 
 ## What you get
 
@@ -137,20 +137,30 @@ tree describes only the AC101B, so on an AC101 board the jack has no sound card.
 
 ## Clocks and overclocking
 
-These clocks run above the A733's stock settings. They were tested on the author's board; yours may differ. The
-Power Save profile and the panel's controls let you go back down.
+On the oc image these clocks run above the A733's stock settings; the standard image runs the CPU at Allwinner's
+stock clocks. They were tested on the author's board; yours may differ. The Power Save profile and the panel's
+controls let you go back down.
 
 | part | in this image | notes |
 |---|---|---|
-| CPU, 2 big cores (Cortex-A76) | up to 3000 MHz | schedutil follows the load |
-| CPU, 6 little cores (Cortex-A55) | up to 2800 MHz | |
+| CPU, 2 big cores (Cortex-A76) | up to 2600 MHz (oc image), 2002 MHz (standard image) | the clock the PLL really makes; schedutil follows the load. Performance stops at 2496 on the oc image: 2600 crashed programs while the local AI model ran |
+| CPU, 6 little cores (Cortex-A55) | up to 2184 MHz (oc image), 1794 MHz (standard image) | Balanced and Performance stop at 2080 on the oc image |
 | Memory | 2040 MHz (standard image), 2136 MHz (oc image) | set by the boot firmware at power-on; Radxa's own firmware runs 1800 MHz |
-| L3 cache (DSU) | 780 MHz stock; 1352 MHz with the panel's module | "with the load" or fixed |
-| GPU | 1008 MHz stock; 400 to 1300 MHz as boot entries | a clock is applied at the next start; run the stress test before keeping a high one |
-| NPU | 492, 852 or 1008 MHz | |
+| L3 cache (DSU) | 780 MHz stock; up to 1274 "with the load"; 1352 with the panel's module | |
+| Interconnect (NSI) | 600 MHz; 800 at every start from the panel | 800 made the GPU about 7 % and the NPU about 6 % faster; the kernel sets it before USB and WiFi start. 1068 hung the author's board: the panel offers it only behind a warning |
+| Memory bus (MBUS) | 600 MHz | 480 and 712 made no difference (712 held 5 minutes of full load); 1068 hung the author's board. 400 and 480 in the panel, 712 and 1068 behind a warning |
+| GPU | 1152 MHz (oc image), 1008 MHz (standard image); 400 to 1400 MHz as boot entries | a clock is applied at the next start; on the author's board 1104 and 1152 held in Vice City at 920 mV and 1200 at 960 mV, while 1296 froze it |
+| NPU | 1008 MHz | its 852 and 492 steps run at about 504 and 126 MHz |
 
 KDE's power slider switches between three profiles: **Power Save** (little cores to 1196 MHz, big cores to 1508,
-memory 854 MHz), **Balanced** (the default) and **Performance** (everything held at the top).
+memory 854 MHz), **Balanced** (the default: little cores to 2080, big cores to 2392) and **Performance** (big cores to
+2496, little cores to 2080: the tops, 2600 and 2184, did not hold under every load). The panel's oc and dynoc presets
+lift both to the tops.
+
+**Correction (2026-12):** the 2026-11-25 README said the big cores ran at up to 3000 MHz and the little cores at up to
+2800. Those were the top entries of the CPU frequency tables. The vendor kernel's CPU clock driver held the cores at
+2236 and 2184 MHz on both 2026-11-25 images. A kernel patch removes that limit, and the tables now hold only the steps
+that ran on the author's board. Kernels come with new images, so the real clocks need a 2026-12-13 image.
 
 ## Voice commands and the NPU
 
@@ -185,7 +195,33 @@ the wake phrase while an answer is being read stops it ("hey cubie, stop").
 its checksum; `a7a-llm` runs it with llama.cpp. It answers without the internet at about two words a second, with
 an 8192-token context (16384 in the settings). It can read the board's temperatures and memory, the folders you
 allow, and the web if you let it (search, a page, the weather); MCP servers can add more tools. Ask in the Assistant
-tab, or "hey assistant, …": the answer comes as a notification, and aloud with speak answers on.
+tab, or "hey assistant, …": the answer comes as a notification, and aloud with speak answers on. It is told today's
+date, in the board's time zone.
+
+## Web search for the board's own model
+
+The board's model searches the web through [SearXNG](https://github.com/searxng/searxng), a search engine that runs on
+the board itself: for each search it asks Google, Yahoo, DuckDuckGo and Mwmbl and puts their answers together. It
+needs no account and no key and keeps no history; only the words searched for leave the board. **Set up web search**
+(Getting started, step 3, or the Assistant's settings) runs `a7a-search setup`: it downloads SearXNG (a pinned
+version, from GitHub) and its Python packages into `~/.local/share/a7a-search` (about 200 MB, a minute or two), writes
+the recommended settings and starts it as a user service, now and at every log-in. Without it the model cannot look
+up news, events or prices.
+
+The recommended settings, in `~/.config/a7a-search/settings.yml` (your changes there stay; remove the file and set up
+again to get these back; `a7a-search off`, then `on`, to take a change):
+
+| setting | why |
+|---|---|
+| `127.0.0.1:8888` | the board only: nothing else on your network can use it |
+| `formats: [html, json]` | the Assistant reads JSON; SearXNG leaves it off by default (a search then answers 403) |
+| engines: google cse, yahoo, duckduckgo web, mwmbl | the ones that answered from here (2026-11 and 2026-12) |
+| off: bing (all four), brave, duckduckgo | Bing by choice; Brave's links come back broken (searxng issue #6967); DuckDuckGo's HTML page answers with a CAPTCHA |
+| safe search moderate, no limiter, no statistics, no image proxy | one owner asks it, and nothing is kept |
+| wikipedia, wikidata: off | they need a way to reach you (`general.contact_url`), sent to Wikimedia with each search |
+
+`a7a-search check "some words"` makes one search and names the engines that answered. A SearXNG on another computer
+goes in the Assistant's settings (the SearXNG address) instead.
 
 ## Cloud assistants
 
@@ -201,8 +237,8 @@ on the board (readable by your user only) and goes nowhere but that provider.
 | Mistral | `mistral-small-latest` | |
 | Perplexity, OpenAI, any OpenAI-compatible server | | |
 
-Each one you add gets a wake phrase from its name ("hey cloud", "hey google"). Brave's search key gives the board's
-own model a web search.
+Each one you add gets a wake phrase from its name ("hey cloud", "hey google"). Brave (its Answers plan, paid) answers
+from Brave's own search; the board's own model searches through SearXNG (above).
 
 ## Updates
 
@@ -228,7 +264,11 @@ The parts that took the most work, on top of Radxa's kernel and Fedora:
   frames a second), and keeps working with KWin 6.8. SuperTuxKart runs natively on Wayland at about 30 fps.
 - **A display corruption storm.** The PowerVR's dma-buf export corrupted the display engine's IOMMU domain; two
   fixes in the `pvrsrvkm` kernel module (an fdinfo NULL guard and a mapping for importers).
-- **GPU faults at 1200 MHz.** Traced and documented; the GPU stays at 1008 MHz unless you pick another clock.
+- **GPU faults at 1200 MHz.** Traced and documented; the standard image runs the GPU at 1008 MHz, the oc image at
+  1152 MHz (920 mV, which held in games on the author's board).
+- **The CPU clocks.** The vendor kernel's CPU clock driver kept the cores at 2236 / 2184 MHz whatever the frequency
+  table asked for, while the kernel reported the table's value. A patch lets the clock follow the table, and
+  `a7a-clock` and the panel show the clock the cores really run at.
 - **The open GPU stack.** The upstream `drm/imagination` driver back-ported to this 6.6 kernel, with Mesa's PowerVR
   Vulkan driver patched for KWin (scratch-buffer reuse, a render-state cache, a load-op program cache).
 - **Kernel fixes ported from Radxa's later tree**: swapped CPU thermal sensors, an IPv4 use-after-free, HDMI DDC retries.

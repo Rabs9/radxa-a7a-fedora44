@@ -2,6 +2,7 @@
 in tools/rpm/. They run rpmbuild for real on tiny fake inputs (a few hundred bytes of payload) and inspect the
 packages with rpm -qp, so a spec regression shows up here and not on the board. Skipped without rpmbuild."""
 
+import atexit
 import os
 import shutil
 import subprocess
@@ -19,8 +20,17 @@ def rpm_q(rpm: Path, *flags: str) -> str:
     return subprocess.run(["rpm", "-qp", *flags, str(rpm)], capture_output=True, text=True, check=True).stdout
 
 
+# build-rpm.sh makes the standard image's device tree from the payload's (tools/standard-dtb.sh --payload, since
+# 2026-12-01); the fake payloads carry no real tree, so this stub stands in (standard-dtb.py: tests/test_standard_dtb.py)
+_STUB_DIR = Path(tempfile.mkdtemp(prefix="a7a-test-stddtb."))
+atexit.register(shutil.rmtree, _STUB_DIR, True)
+STD_STUB = _STUB_DIR / "standard-dtb.sh"
+STD_STUB.write_text('#!/bin/bash\n[ "$1" = --payload ] || exit 2\nd="$2/boot/dtb-standard/allwinner"; mkdir -p "$d" && '
+                    '{ printf "standard of: "; cat "$2/boot/dtb/allwinner/sun60i-a733-cubie-a7a.dtb"; } > "$d/sun60i-a733-cubie-a7a.dtb"\n')
+
+
 def run(script: str, env: dict, *args: str) -> subprocess.CompletedProcess:
-    e = dict(os.environ, **env)
+    e = dict(os.environ, A7A_STANDARD_DTB_SH=str(STD_STUB), **env)
     return subprocess.run([str(P / "tools" / script), *args], capture_output=True, text=True, env=e, timeout=300)
 
 
@@ -39,6 +49,9 @@ def fake_payload(root: Path, rel: str, pvr: bool, pvrsrvkm: bool = True) -> Path
     (pay / "boot" / "dtb" / "allwinner").mkdir(parents=True)
     (pay / "boot" / f"Image-{rel}").write_bytes(b"\x7fELF fake kernel " + rel.encode())
     (pay / "boot" / "dtb" / "allwinner" / "sun60i-a733-cubie-a7a.dtb").write_bytes(b"\xd0\x0d\xfe\xed fake dtb")
+    # what build-rpm.sh adds before rpmbuild (the re-wrap tests run rpmbuild on the spec directly)
+    (pay / "boot" / "dtb-standard" / "allwinner").mkdir(parents=True)
+    (pay / "boot" / "dtb-standard" / "allwinner" / "sun60i-a733-cubie-a7a.dtb").write_bytes(b"\xd0\x0d\xfe\xed fake standard dtb")
     mods = pay / "lib" / "modules" / rel
     (mods / "kernel" / "drivers").mkdir(parents=True)
     (mods / "kernel" / "drivers" / "fake.ko").write_bytes(b"ko")
@@ -84,6 +97,8 @@ class TestKernelRpm(unittest.TestCase):
         files = rpm_q(rpm, "-l").splitlines()
         self.assertIn(f"/boot/vmlinuz-{rel}", files)
         self.assertIn(f"/usr/lib/linux-image-{rel}/allwinner/sun60i-a733-cubie-a7a.dtb", files)
+        # the standard image's tree beside it, so a standard system stays standard through a kernel update
+        self.assertIn(f"/usr/lib/linux-image-{rel}-standard/allwinner/sun60i-a733-cubie-a7a.dtb", files)
         self.assertIn(f"/usr/lib/modules/{rel}/kernel/drivers/fake.ko", files)
         self.assertIn("/usr/lib/firmware/aic8800D80/fmacfw_8800d80_u02.bin", files)
         self.assertIn("/usr/lib/firmware/powervr/rogue_36.56.104.183_v1.fw", files)
@@ -165,7 +180,8 @@ class TestKernelRpm(unittest.TestCase):
         # A7A_PAYLOAD=output/payload-<rel> as typed on the command line: rpmbuild's %install runs in another directory
         rel = "6.6.98-a7apvr.202609091821"
         fake_payload(Path(self.tmp.name), rel, pvr=True, pvrsrvkm=False)
-        e = dict(os.environ, A7A_OUTPUT=str(self.out), A7A_PAYLOAD=f"payload-{rel}", A7A_RPM_BUILD="202609092000")
+        e = dict(os.environ, A7A_OUTPUT=str(self.out), A7A_PAYLOAD=f"payload-{rel}", A7A_RPM_BUILD="202609092000",
+                 A7A_STANDARD_DTB_SH=str(STD_STUB))
         r = subprocess.run([str(P / "tools" / "build-rpm.sh")], capture_output=True, text=True, env=e, cwd=self.tmp.name, timeout=300)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(len(list((self.out / "rpms").glob("kernel-a7apvr-*.rpm"))), 1)
@@ -340,15 +356,32 @@ class TestToolsRpms(unittest.TestCase):
                                                 "/usr/local/bin/a7a-gpu-stat", "/etc/sudoers.d/a7a-gpu-stat",
                                                 "/usr/local/bin/a7a-ac101-dtb",
                                                 "/usr/lib/systemd/system/a7a-codec.service",
+                                                "/usr/lib/systemd/system/a7a-fan.service",
+                                                "/usr/lib/systemd/system/a7a-nsi.service",
                                                 "/usr/lib/tmpfiles.d/a7a-x11.conf",
                                                 "/usr/share/wireplumber/wireplumber.conf.d/51-a7a-ac101.conf",
                                                 "/usr/local/bin/a7a-voice", "/usr/lib/systemd/user/a7a-voice.service",
+                                                "/usr/local/bin/a7a-search", "/usr/lib/systemd/user/a7a-search.service",
                                                 "/usr/local/bin/a7a-clock-keep", "/usr/lib/systemd/system/a7a-clock-keep.service",
+                                                "/usr/lib/systemd/system-shutdown/a7a-nsi-stock",
                                                 "/usr/lib/systemd/system/a7a-clock-keep-tick.service",
                                                 "/usr/lib/systemd/system/a7a-clock-keep.timer",
                                                 "/usr/lib/systemd/system/multi-user.target.wants/a7a-clock-keep.service",
                                                 "/usr/lib/systemd/system/timers.target.wants/a7a-clock-keep.timer",
                                                 "/usr/lib/udev/rules.d/70-a7a-voice-uinput.rules"] + tuned + npu))
+        # systemd-shutdown runs only executable files in its directory: the NSI hook must be one, and the repo's file
+        dump = {l.split()[0]: l.split()[4] for l in rpm_q(rpm, "--dump").splitlines()}
+        self.assertEqual(dump["/usr/lib/systemd/system-shutdown/a7a-nsi-stock"][-3:], "755")
+        # the 12 V fan's choice outlives kernel updates: the file trigger re-applies it only on a running system with
+        # the choice made, and an erase disables the services the tool enabled
+        triggers = rpm_q(rpm, "--filetriggers")
+        self.assertIn("/usr/lib/linux-image-", triggers)
+        self.assertIn("/etc/a7a/fan", triggers)
+        self.assertIn("/etc/a7a/nsi-boot", triggers)
+        self.assertIn("a7a-clock nsi reapply", triggers)
+        self.assertIn("/run/systemd/system", triggers)
+        self.assertIn("disable a7a-codec.service a7a-fan.service a7a-nsi.service", rpm_q(rpm, "--scripts"))
+        self.assertIn("a7a-clock nsi boot 600", rpm_q(rpm, "--scripts"))   # erased: NSI from every start back to 600 first
         requires = rpm_q(rpm, "--requires")
         for dep in ["bash", "python3", "sudo", "NetworkManager"]:
             self.assertIn(dep, requires)
@@ -358,12 +391,16 @@ class TestToolsRpms(unittest.TestCase):
         self.assertNotIn("pyqt6", recommends.lower())     # the Qt clock window is gone: a7a-panel took its place
         self.assertIn("dtc", recommends)
         self.assertIn("alsa-utils", recommends)           # amixer: the AC101's playback path (a7a-clock codec)
-        self.assertEqual(rpm_q(rpm, "--scripts"), "")
+        # one scriptlet only: an erase disables the services `a7a-clock codec ac101` and `fan 12v` enabled (2026-12-01);
+        # nothing runs on install or update (the clock keeper is switched on by links, the codec and fan by the tool)
+        scripts = rpm_q(rpm, "--scripts")
+        self.assertEqual([l.split(" scriptlet")[0] for l in scripts.splitlines() if " scriptlet (" in l], ["preuninstall"])
+        self.assertIn('[ "$1" -eq 0 ]', scripts)
         root = Path(self.tmp.name) / "b"
         root.mkdir()
         unpack(rpm, root)
         for f in ["pvr-desktop", "pvr-run", "a7a-clock", "npu-run", "llm/a7a-llm", "a7a-gpu-stat", "a7a-ac101-dtb",
-                  "a7a-voice", "a7a-clock-keep"]:
+                  "a7a-voice", "a7a-search", "a7a-clock-keep"]:
             installed = root / "usr/local/bin" / Path(f).name
             self.assertEqual(installed.read_bytes(), (P / "tools/board" / f).read_bytes(), f)
             self.assertTrue(os.access(installed, os.X_OK), f)
@@ -401,6 +438,13 @@ class TestToolsRpms(unittest.TestCase):
         self.assertIn(f"/{voice} 100644 root ", modes)
         self.assertIn("pipewire-utils", recommends)
         self.assertIn("libnotify", recommends)
+        # web search for the Assistant: a user unit, off until `a7a-search setup` or `on` (tests/test_a7a_search.py);
+        # git downloads SearXNG, a weak dependency (the offline image build)
+        search = "usr/lib/systemd/user/a7a-search.service"
+        self.assertEqual((root / search).read_bytes(), (P / "tools/board/systemd/a7a-search.service").read_bytes())
+        self.assertIn(f"/{search} 100644 root ", modes)
+        self.assertIn("git-core", recommends)
+        self.assertNotIn("git", rpm_q(rpm, "--requires"))
         if shutil.which("visudo"):
             self.assertEqual(subprocess.run(["visudo", "-cqf", str(drop)]).returncode, 0)
         self.assertIn("tuned-ppd", recommends)
@@ -557,11 +601,13 @@ class TestRewrap(unittest.TestCase):
         shutil.copy(rpm, dest)
         return dest
 
-    def old_kernel(self, rel: str, pvr: bool, spec: Path = P / "tools/rpm/kernel-a7a.spec") -> Path:
+    def old_kernel(self, rel: str, pvr: bool, spec: Path = P / "tools/rpm/kernel-a7a.spec", standard: bool = False) -> Path:
+        """standard: built with the standard image's tree, as every kernel since 2026-12-01 (September's: without)"""
         pay = fake_payload(self.d, rel, pvr)
         flav = "a7apvr" if pvr else "a7a"
+        extra = {"a7a_standard": "1"} if standard else {}
         return self.old(spec, f"kernel-{flav}-*.rpm", a7a_name=f"kernel-{flav}", a7a_flavour=flav, a7a_rel=rel,
-                        a7a_ver=rel.replace("-", "_"), a7a_build="202609100744", a7a_payload=pay)
+                        a7a_ver=rel.replace("-", "_"), a7a_build="202609100744", a7a_payload=pay, **extra)
 
     def rewrap(self, *rpms: Path) -> subprocess.CompletedProcess:
         return run("rewrap-rpm.sh", {"A7A_OUTPUT": str(self.out)}, *map(str, rpms))
@@ -626,6 +672,15 @@ class TestRewrap(unittest.TestCase):
         # again: nothing to do
         r = self.rewrap(*[self.out / "rpms" / p.name for p in (vendor, open_, mesa)])
         self.assertEqual((r.returncode, r.stdout.count("built as a7a-fedora already")), (0, 3), r.stdout)
+
+    def test_a_kernel_with_the_standard_tree_is_wrapped_again_with_that_very_tree(self):
+        rel = "6.6.98-a7a.202612012026"
+        old = self.old_kernel(rel, pvr=False, standard=True)
+        self.assertIn(f"/usr/lib/linux-image-{rel}-standard/allwinner/sun60i-a733-cubie-a7a.dtb", rpm_q(old, "-l"))
+        before = self.before(old)
+        r = self.rewrap(old)          # a new tree (the stub's "standard of: ...") would differ, and be refused
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.check(old, before)
 
     def test_a_package_that_would_come_out_different_is_left_as_it_was(self):
         # built with a spec whose %post differs from today's: the re-wrap would change what the package does

@@ -58,9 +58,11 @@ MV=$(for r in /sys/class/regulator/regulator.*; do n=$(cat $r/name 2>/dev/null);
 info "gpu0 ${CLK:-?} MHz (pll-gpu ${PLL:-?} MHz), dcdc4 ${MV:-?} mV"
 case "${CLK%.*}:${MV}" in
   600:800|840:800|1008:800) ok "validated clock/voltage pair" ;;
-  1200:920) warn "1200 MHz @ 920 mV: untested pair (clock-ceiling.sh first)" ;;
-  1200:*) fail "1200 MHz at ${MV} mV: known unstable at 800 mV (computed-looking GPU faults)" ;;
-  *) warn "unvalidated pair ${CLK} MHz @ ${MV} mV (validated: 600/840/1008 @ 800)" ;;
+  # 2026-12-06, Vice City with NSI 800 (each: a 5-minute glmark2 soak, then 8-12 minutes of the game, 0 recoveries)
+  1104:920|1152:920|1200:960) ok "game-tested clock/voltage pair (Vice City, 2026-12-06)" ;;
+  1200:920) warn "1200 MHz @ 920 mV did not hold in games (at 960 mV it did, 2026-12-06)" ;;
+  1200:800) fail "1200 MHz at 800 mV: known unstable (computed-looking GPU faults)" ;;
+  *) warn "unvalidated pair ${CLK} MHz @ ${MV} mV (validated: 600/840/1008 @ 800; game-tested: 1104/1152 @ 920, 1200 @ 960)" ;;
 esac
 
 echo "-- power management"

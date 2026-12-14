@@ -1,0 +1,17 @@
+# a7a-clock fan 12v enables this (and fan 5v disables it), never a preset. At boot: a device tree that a new kernel
+# package brought gets the 12v fan values; when it stops at shutdown: the trees again, so a kernel installed during
+# this boot starts with them (the board-tools package's file trigger does it at the install already)
+[Unit]
+Description=a7a: the 4-pin 12 V fan in every device tree (a7a-clock fan)
+ConditionPathExists=/etc/a7a/fan
+# a7a-codec.service rewrites the same trees: one after the other (and stopped the other way round)
+After=local-fs.target a7a-codec.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/a7a-clock fan reapply
+ExecStop=/usr/local/bin/a7a-clock fan reapply
+
+[Install]
+WantedBy=multi-user.target

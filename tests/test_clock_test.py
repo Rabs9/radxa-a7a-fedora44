@@ -121,6 +121,31 @@ class GpuEntryAcrossARestart(unittest.TestCase):
         self.assertEqual(r.returncode, 2, r.stdout)
         self.assertEqual(b.menu(), waiting)
 
+    def test_on_linux_7_nothing_runs_and_nothing_changes(self):
+        for args in ((), ("--no-session",), ("gpu-set",), ("gpu-verify",)):
+            with self.subTest(args=args):
+                b = self.board()
+                b.stub("uname", '[ "$1" = -r ] && echo 7.3.6-test || /usr/bin/uname "$@"')
+                (b.tmp / "session").write_text("")
+                before = b.menu()
+                r = b.clock_test(*args)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("a7a-clock check", r.stdout)
+                self.assertEqual(b.menu(), before)
+                self.assertEqual(b.left_behind(), [])
+
+    def test_on_linux_7_an_unfinished_6_6_run_is_named_and_left_alone(self):
+        b = self.board()
+        self.assertEqual(b.clock_test("gpu-set").returncode, 0)
+        waiting = b.menu()
+        b.stub("uname", '[ "$1" = -r ] && echo 7.3.6-test || /usr/bin/uname "$@"')
+        r = b.clock_test("gpu-verify")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("an unfinished GPU entry test is on this board", r.stdout)
+        self.assertIn("start the 6.6 kernel and run 'clock-test.sh gpu-verify' there", r.stdout)
+        self.assertEqual(b.menu(), waiting)
+        self.assertIn("clock-test.state", b.left_behind())
+
     def test_set_takes_a_label_nobody_uses(self):
         b = self.board()
         b.ext.write_text(b.ext.read_text() + "\nlabel g_840_800\n\tlinux /boot/vmlinuz-x\n")

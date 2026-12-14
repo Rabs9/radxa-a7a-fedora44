@@ -21,6 +21,8 @@ Options: --conf PATH (default /boot/extlinux/extlinux.conf), --root DIR with --c
 refuse a write that would make the entry just added, the new default (fallback, default) or the
 recovery entry point at a missing kernel or fdtdir (other entries are not judged: a stale
 hand-made entry must not block a kernel package's %post), --dry-run to print the result instead.
+On the standard image (/etc/a7a-image-variant under --root says variant=standard) every entry this tool makes
+boots the kernel's standard device trees (the vendor's clocks), whatever the entry it is cloned from boots.
 The file is immutable on shipped images (chattr +i): it is cleared and restored around a write.
 Python 3 standard library only, so it runs on the board and in this project's tests.
 """
@@ -128,12 +130,37 @@ def kernel_entries(conf: Conf) -> List[Entry]:
 RELEASE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
 
 
-def dtb_dir(release: str, like: Optional[Entry]) -> str:
+VARIANT_FILE = "etc/a7a-image-variant"
+
+
+def is_standard_image(root: Path) -> bool:
+    """The standard image says so in /etc/a7a-image-variant (variant=standard). Its first release (20261125) booted
+    the package's overclocked trees all the same, as no kernel package had standard ones yet: the marker, not the
+    entry a new one is cloned from, says what such a system is meant to boot."""
+    try:
+        text = (root / VARIANT_FILE).read_text()
+    except (OSError, UnicodeDecodeError):
+        return False
+    return any(line.strip() == "variant=standard" for line in text.splitlines())
+
+
+def missing_standard_tree(entry: Entry, root: Path) -> Optional[str]:
+    """On the standard image an entry may point at a standard tree its kernel never shipped (the 20261125 image's
+    September kernels have none): refused even without --check-files, where the overclocked tree used to stand."""
+    d = entry.fields.get("fdtdir", "")
+    if d.rstrip("/").endswith("-standard") and not (root / d.strip("/")).is_dir():
+        return (f"refusing to write: {entry.label} would boot {d}, which does not exist (the standard image boots the "
+                f"kernel's standard device trees; this kernel has none)")
+    return None
+
+
+def dtb_dir(release: str, like: Optional[Entry], standard_image: bool = False) -> str:
     """fdtdir of an entry for <release>: the kernel package's device trees, or the standard ones beside them
-    (/usr/lib/linux-image-<release>-standard/, the vendor's clocks: tools/standard-dtb.sh) when the entry it is
-    modelled on boots those. A standard system stays standard through a kernel update; a kernel that comes without
-    its standard device tree then fails --check-files instead of booting the overclocked one unasked."""
-    standard = like is not None and like.fields.get("fdtdir", "").rstrip("/").endswith("-standard")
+    (/usr/lib/linux-image-<release>-standard/, the vendor's clocks: tools/standard-dtb.sh) on the standard image or
+    when the entry it is modelled on boots those. A standard system stays (or, from the 20261125 image, becomes)
+    standard through a kernel update; a kernel that comes without its standard device tree then fails --check-files
+    instead of booting the overclocked one unasked."""
+    standard = standard_image or (like is not None and like.fields.get("fdtdir", "").rstrip("/").endswith("-standard"))
     return f"/usr/lib/linux-image-{release}{'-standard' if standard else ''}/"
 
 
@@ -142,7 +169,7 @@ def release_of(entry: Entry) -> Optional[str]:
     return m.group(1) if m else None
 
 
-def add_kernel(conf: Conf, release: str, make_default: bool = False) -> Entry:
+def add_kernel(conf: Conf, release: str, make_default: bool = False, standard_image: bool = False) -> Entry:
     if not RELEASE.fullmatch(release):
         raise ValueError(f"release {release!r} is not a kernel release (letters, digits and . _ + - only)")
     label = f"fedora-{release}"
@@ -155,7 +182,7 @@ def add_kernel(conf: Conf, release: str, make_default: bool = False) -> Entry:
     if existing is None:
         fields = dict(base.fields)
         fields["linux"] = f"/boot/vmlinuz-{release}"
-        fields["fdtdir"] = dtb_dir(release, base)
+        fields["fdtdir"] = dtb_dir(release, base, standard_image)
         fields.pop("initrd", None)
         old_rel = release_of(base)
         ml = fields.get("menu label", f"Fedora, Linux {release}")
@@ -183,7 +210,7 @@ TEST_ROOT = re.compile(r"PARTUUID=[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]
 TEST_NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
 
 
-def add_test_entry(conf: Conf, name: str, release: str, root: str) -> Entry:
+def add_test_entry(conf: Conf, name: str, release: str, root: str, standard_image: bool = False) -> Entry:
     """Entry test-<name>: the kernel and DTB <release> of THIS disk with another root filesystem, e.g. an image on a
     USB stick (root=PARTUUID=<its partition 3>). For trying a system without giving up the one on this card: never
     the default, behind the kernels and in front of recovery, replaced when it exists; fallback and prune do not see
@@ -201,7 +228,7 @@ def add_test_entry(conf: Conf, name: str, release: str, root: str) -> Entry:
         raise SystemExit("extlinux.conf has no entries to clone from")
     fields = dict(base.fields)
     fields["linux"] = f"/boot/vmlinuz-{release}"
-    fields["fdtdir"] = dtb_dir(release, base)
+    fields["fdtdir"] = dtb_dir(release, base, standard_image)
     fields.pop("initrd", None)
     fields["menu label"] = f"TEST {name}: root on {root}, Linux {release}"
     words = [w for w in fields.get("append", "").split() if not w.startswith("root=") and w != "rootwait"]
@@ -331,17 +358,23 @@ def main(argv: Optional[List[str]] = None) -> Tuple[int, str]:
             out.append(f"{'*' if e.label == conf.default else ' '} {e.label} [{i}] {e.fields.get('linux', '?')} {e.fields.get('fdtdir', '')}")
     elif args.cmd == "add":
         try:
-            add_kernel(conf, args.release, make_default=args.default)
+            std = is_standard_image(Path(args.root))
+            entry = add_kernel(conf, args.release, make_default=args.default, standard_image=std)
         except ValueError as e:
             return 1, str(e)
+        if std and (err := missing_standard_tree(entry, Path(args.root))):
+            return 1, err
         out.append(f"added fedora-{args.release}" + (" as default" if args.default else ""))
         changed = True
         touched = [f"fedora-{args.release}"] + (recovery if args.default else [])
     elif args.cmd == "add-test":
         try:
-            entry = add_test_entry(conf, args.name, args.release, args.test_root)
+            std = is_standard_image(Path(args.root))
+            entry = add_test_entry(conf, args.name, args.release, args.test_root, std)
         except ValueError as e:
             return 1, str(e)
+        if std and (err := missing_standard_tree(entry, Path(args.root))):
+            return 1, err
         out.append(f"added {entry.label}: Linux {args.release} with root={args.test_root} (entry {conf.entries.index(entry) + 1} at the menu; "
                    f"the default stays {conf.default})")
         changed = True

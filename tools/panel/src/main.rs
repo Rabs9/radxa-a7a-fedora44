@@ -22,6 +22,7 @@ mod guide;
 mod mcp;
 mod online;
 mod prefs;
+mod search;
 mod sys;
 mod ui;
 mod voice;
@@ -35,7 +36,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const HISTORY: usize = 60;
-const GPU_CLOCKS: [u32; 6] = [400, 600, 800, 1008, 1200, 1300];
+const GPU_CLOCKS: [u32; 9] = [400, 600, 800, 1008, 1104, 1152, 1200, 1300, 1400];
+/// above it the GPU clocks ask first: 1296 froze Vice City and 1300 did not hold in games on this board (2026-12-06:
+/// 1104 and 1152 held at 920 mV, 1200 at 960)
+const GPU_TESTED: u32 = 1200;
 /// The tab's choice of who answers, for this board's own model.
 const BOARD_MODEL: &str = "this board's model";
 const SUGGESTIONS: [&str; 3] = ["How hot is the board right now?", "What is using the most memory?", "Which kernel and Fedora release is this?"];
@@ -68,6 +72,9 @@ enum Message {
     Tab(Tab),
     Power(&'static str),
     Run(Vec<String>),
+    /// a setting past the tested limit, pressed: the Controls section it is in, its a7a-clock arguments (--force
+    /// included) and the warning that section shows beside "Set it anyway"; None: cancelled
+    Arm(Option<(&'static str, Vec<String>, String)>),
     Done(String),
     /// the 3.5 mm jack, as `a7a-clock codec state` says
     Jack(sys::Jack),
@@ -119,6 +126,13 @@ enum Message {
     FolderAdd,
     FolderRemove(usize),
     WebSearch(bool),
+    /// the SearXNG address typed in the settings ("" for this board's own)
+    Searxng(String),
+    // web search on the board (a7a-search: search.rs)
+    SearchStatus(search::Status),
+    SearchSetup,
+    SearchOn,
+    SearchDone(String),
     FetchUrl(bool),
     Weather(bool),
     Memory(u32),
@@ -214,6 +228,8 @@ struct Panel {
     cap_little: Option<u32>,
     cap_big: Option<u32>,
     gpu_clock: u32,
+    /// the setting past what held that waits for "Set it anyway" (Message::Arm)
+    armed: Option<(&'static str, Vec<String>, String)>,
     screenshot: Option<String>,
     // the Assistant
     lines: Vec<Line>,
@@ -286,6 +302,10 @@ struct Panel {
     voice_gen: u64,
     /// the found applications' commands are shown (folded away at first)
     voice_show_apps: bool,
+    // web search on the board (search.rs): its state, a status asked for, a setup or a start running
+    search: search::Status,
+    search_pending: bool,
+    search_busy: bool,
     // Getting started (guide.rs)
     guide_open: bool,
     /// as saved in panel.json: the guide opens with the panel
@@ -344,7 +364,8 @@ impl Panel {
             busy: false,
             cap_little: None,
             cap_big: None,
-            gpu_clock: 1008,
+            gpu_clock: 1152,
+            armed: None,
             screenshot,
             lines: Vec::new(),
             history: vec![json!({"role": "system", "content": agent::SYSTEM_PROMPT})],
@@ -391,6 +412,9 @@ impl Panel {
             voice_busy: false,
             voice_gen: 0,
             voice_show_apps: false,
+            search: if demo { search::demo() } else { search::Status::default() },
+            search_pending: false,
+            search_busy: false,
             guide_open: false,
             guide_at_start: guide::at_start(&guide::path()),
             guide_error: String::new(),
@@ -485,7 +509,8 @@ impl Panel {
                         self.wifi_pending = true;
                         tasks.push(Task::perform(blocking(sys::wifi), Message::Wifi));
                     }
-                    if matches!(self.tab, Tab::Overview | Tab::Hardware) && self.ticks % 2 == 0 && !self.gpu_pending {
+                    // (the Controls tab too: its interconnect buttons show the NSI clock it reads)
+                    if matches!(self.tab, Tab::Overview | Tab::Hardware | Tab::Controls) && self.ticks % 2 == 0 && !self.gpu_pending {
                         self.gpu_pending = true;
                         tasks.push(Task::perform(blocking(sys::gpu_stat), Message::GpuStat));
                     }
@@ -507,7 +532,8 @@ impl Panel {
                     self.cap_little = Some(s.little.cap);
                     self.cap_big = Some(s.big.cap);
                 }
-                if let Some(b) = self.privileged.gpu_boot_mhz {
+                // Linux 7.x: the clock chosen for the next start, when there is one
+                if let Some(b) = self.privileged.gpu_next.or(self.privileged.gpu_boot_mhz) {
                     if self.ticks < 4 {
                         self.gpu_clock = b;
                     }
@@ -528,6 +554,13 @@ impl Panel {
                 let setting_up = self.voice.setup.as_ref().is_some_and(|p| p.error.is_empty());
                 if (self.tab == Tab::Voice || self.guide_open) && (self.ticks % 2 == 0 || self.voice_busy || setting_up) {
                     tasks.push(self.voice_poll());
+                }
+                // web search's state, while the guide or the Assistant's settings show it: every 2 s, every second
+                // while it is being set up
+                if (self.guide_open || (self.tab == Tab::Assistant && self.settings_open))
+                    && (self.ticks % 2 == 0 || self.search_busy || self.search.setting_up())
+                {
+                    tasks.push(self.search_poll());
                 }
                 // the guide's model step: a download finished, a model copied in by hand
                 if self.guide_open && !self.demo && self.ticks % 3 == 0 {
@@ -624,9 +657,11 @@ impl Panel {
             }
             Message::Run(args) => {
                 if self.busy {
+                    // a "Set it anyway" pressed now stays on screen, to be pressed again
                     self.note("… a command is still running: wait for it".into());
                     return Task::none();
                 }
+                self.armed = None;
                 self.note(format!("$ a7a-clock {}", args.join(" ")));
                 if self.demo {
                     self.note("(demo: nothing was changed)".into());
@@ -634,6 +669,10 @@ impl Panel {
                 }
                 self.busy = true;
                 Task::perform(blocking(move || sys::a7a_clock(args)), Message::Done)
+            }
+            Message::Arm(a) => {
+                self.armed = a;
+                Task::none()
             }
             Message::Done(out) => {
                 self.busy = false;
@@ -689,7 +728,14 @@ impl Panel {
                 self.gpu_clock = c;
                 Task::none()
             }
-            Message::ApplyGpu => self.update(Message::Run(vec!["gpu".into(), self.gpu_clock.to_string()])),
+            Message::ApplyGpu => {
+                let args = vec!["gpu".to_string(), self.gpu_clock.to_string()];
+                if self.gpu_clock > GPU_TESTED {
+                    let warn = format!("GPU {} MHz is past the tested limit: on this board 1296 froze Vice City and 1300 did not hold in games, 1400 was never tried in one. It is a boot entry, applied at the next start; 1152 goes back.", self.gpu_clock);
+                    return self.update(Message::Arm(Some(("GPU", args, warn))));
+                }
+                self.update(Message::Run(args))
+            }
             Message::Shot(shot) => {
                 if let Some(path) = &self.screenshot {
                     let _ = std::fs::write(path, &shot.rgba);
@@ -1138,6 +1184,34 @@ impl Panel {
                 self.prefs_edit.web_search = on;
                 Task::none()
             }
+            Message::Searxng(a) => {
+                self.prefs_edit.searxng = a;
+                Task::none()
+            }
+            Message::SearchStatus(s) => {
+                self.search_pending = false;
+                self.search = s;
+                Task::none()
+            }
+            Message::SearchSetup | Message::SearchOn => {
+                if self.search_busy {
+                    return Task::none();
+                }
+                let setup = matches!(message, Message::SearchSetup);
+                self.note(format!("$ a7a-search {}", if setup { "setup" } else { "on" }));
+                if self.demo {
+                    self.note("(demo: nothing downloaded)".into());
+                    return Task::none();
+                }
+                // a minute or two: the ticks ask for the progress every second meanwhile (search_busy)
+                self.search_busy = true;
+                Task::perform(blocking(if setup { search::setup } else { search::on }), Message::SearchDone)
+            }
+            Message::SearchDone(out) => {
+                self.search_busy = false;
+                self.note(out);
+                self.search_poll()
+            }
             Message::FetchUrl(on) => {
                 self.prefs_edit.fetch_url = on;
                 Task::none()
@@ -1549,6 +1623,15 @@ impl Panel {
         Task::perform(blocking(voice::hush), Message::Hushed)
     }
 
+    /// Asks a7a-search for its state, unless a question is out already (or in the demo).
+    fn search_poll(&mut self) -> Task<Message> {
+        if self.demo || self.search_pending {
+            return Task::none();
+        }
+        self.search_pending = true;
+        Task::perform(blocking(search::status), Message::SearchStatus)
+    }
+
     /// Asks the listener for its state, unless a question is out already (or there is no listener: the demo).
     fn voice_poll(&mut self) -> Task<Message> {
         if self.demo || self.voice_pending {
@@ -1711,13 +1794,23 @@ impl Panel {
             Some(spark(&self.hist_little, ui::LITTLE)),
         );
         let g = &self.gpu;
+        // the vendor kernel runs the boot entry's clock; Linux 7.x scales below its top and steps down with heat
+        let how = if s.mainline {
+            match (p.gpu_next, p.gpu_boot_mhz) {
+                (Some(n), Some(b)) if n != b => format!("top {b}, {n} from the next 7.x start"),
+                (_, Some(b)) => format!("top {b}, lower when hot"),
+                _ => "lower when hot".into(),
+            }
+        } else {
+            "fixed by the boot entry".into()
+        };
         let gpu_sub = match g.load {
             Some(l) => format!(
-                "busy {l}% · {} MB · {} mV, fixed by the boot entry",
+                "busy {l}% · {} MB · {} mV, {how}",
                 g.mem_mb.map(|v| v.to_string()).unwrap_or("—".into()),
                 p.gpu_mv.map(|v| v.to_string()).unwrap_or("—".into())
             ),
-            None => format!("{} mV · fixed, set by the boot entry", p.gpu_mv.map(|v| v.to_string()).unwrap_or("—".into())),
+            None => format!("{} mV · {how}", p.gpu_mv.map(|v| v.to_string()).unwrap_or("—".into())),
         };
         let gpu = card(
             "GPU · PowerVR BXM-4-64",
@@ -1730,21 +1823,23 @@ impl Panel {
         let ram = card(
             "Memory · LPDDR5",
             ui::RAM,
-            format!("{} MHz", s.ram.cur),
+            // Linux 7.x: the memory PLL now (root-only: a7a-clock json); ram_boot is the clock of the NEXT power-on
+            if s.mainline { g.ram_mhz.map(|v| format!("{v} MHz")).unwrap_or("—".into()) } else { format!("{} MHz", s.ram.cur) },
             format!("{:.1} of {:.1} GB in use", mem_used as f32 / 1024.0, s.mem_total_mb as f32 / 1024.0),
             Some(spark(&self.hist_mem, ui::RAM)),
         );
-        let npu = card("NPU · 3 TOPS", ui::NPU, format!("{} MHz", s.npu.cur), format!("rates {}", list(&s.npu.rates)), None);
-        let dsu = card(
-            "L3 cache · DSU",
+        let npu_sub = match s.npu_next {
+            Some(n) if s.mainline && n != s.npu.cur => format!("rates {} · {n} from the next 7.x start", list(&s.npu.rates)),
+            _ => format!("rates {}", list(&s.npu.rates)),
+        };
+        let npu = card("NPU · 3 TOPS", ui::NPU, if s.npu.cur == 0 { "—".into() } else { format!("{} MHz", s.npu.cur) }, npu_sub, None);
+        let (dsu_now, dsu_how) = dsu_card(p, g, s.mainline);
+        let dsu = card("L3 cache · DSU", ui::DSU, dsu_now, dsu_how, None);
+        let bus = card(
+            "Interconnect · NSI",
             ui::DSU,
-            match (p.dsu_mhz, p.dsu_module.as_str(), p.dsu_rung_mhz) {
-                (Some(v), _, _) => format!("{v} MHz"),
-                (None, "dsu_dyn", Some(r)) => format!("with the load + {r}"),
-                (None, "dsu_dyn", None) => "with the load".into(),
-                _ => "—".into(),
-            },
-            if p.dsu_module.is_empty() || p.dsu_module == "none" { "stock (no module)".into() } else { format!("module {}", p.dsu_module) },
+            g.nsi_mhz.map(|v| format!("{v} MHz")).unwrap_or("—".into()),
+            format!("memory bus (MBUS) {}", g.mbus_mhz.map(|v| format!("{v} MHz")).unwrap_or("—".into())),
             None,
         );
         let temps = self.temps_card();
@@ -1752,7 +1847,7 @@ impl Panel {
         column![
             row![big, little].spacing(14),
             row![gpu, ram].spacing(14),
-            row![npu, dsu].spacing(14),
+            row![npu, dsu, bus].spacing(14),
             row![temps, power].spacing(14),
         ]
         .spacing(14)
@@ -1792,9 +1887,19 @@ impl Panel {
                 text("The same setting as the power slider in the system tray.").size(12).color(ui::DIM),
                 row![b("power-saver", ui::DSU), b("balanced", ui::GOOD), b("performance", ui::HOT)].spacing(8),
                 text(match cur {
-                    "Power Save" => "Little cores up to 1196 MHz, big up to 1508, memory 854 MHz.",
-                    "Performance" => "All clocks held at the top, memory at full speed.",
-                    _ => "Clocks follow the load up to 2800 / 3000 MHz, memory at full speed.",
+                    "Power Save" => "Little cores up to 1196 MHz, big up to 1508, memory 854 MHz.".to_string(),
+                    // the A55's 2184 top is left out (a7a-clock PERF_L, 2026-12-05): with the whole chip loaded it
+                    // did not hold beside the A76's top; the caps as they are, like Balanced below
+                    "Performance" => format!(
+                        "Clocks follow the load, big cores up to {} MHz and little up to {}, memory at full speed.",
+                        self.snap.big.cap, self.snap.little.cap
+                    ),
+                    // Balanced leaves the oc tables' top steps out (a7a-clock caps_for); the caps as they are, so the
+                    // text holds on the standard image too, whose tables end below them
+                    _ => format!(
+                        "Clocks follow the load, little cores up to {} MHz and big up to {}, memory at full speed.",
+                        self.snap.little.cap, self.snap.big.cap
+                    ),
                 })
                 .size(12)
                 .color(ui::DIM),
@@ -1822,18 +1927,30 @@ impl Panel {
         let dsu = &self.privileged.dsu_module;
         let rung = self.privileged.dsu_rung_mhz;
         let gov = pick_list(s.big.governors.clone(), Some(s.big.governor.clone()), Message::Governor).text_size(13);
+        // the extreme steps join the caps while they are on (a7a-clock cpu-extreme)
+        let xon = s.boost == Some(true);
+        let steps = |c: &sys::Cluster| {
+            let mut v = c.steps.clone();
+            if xon {
+                v.extend(c.extreme.iter().copied());
+            }
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
         let caps = row![
             text("little up to").size(13).color(ui::DIM),
-            pick_list(s.little.steps.clone(), self.cap_little, Message::CapLittle).text_size(13),
+            pick_list(steps(&s.little), self.cap_little, Message::CapLittle).text_size(13),
             text("big up to").size(13).color(ui::DIM),
-            pick_list(s.big.steps.clone(), self.cap_big, Message::CapBig).text_size(13),
+            pick_list(steps(&s.big), self.cap_big, Message::CapBig).text_size(13),
             button(text("Apply").size(13)).padding([7, 14]).style(ui::pill(ui::BIG, false)).on_press(Message::ApplyCaps),
             run("Lift the caps".into(), vec!["cpumax", "max", "max"], ui::BIG, false),
         ]
         .spacing(10)
         .align_y(Alignment::Center);
+        let gpu_clocks: Vec<u32> = if s.mainline && !self.privileged.gpu_opps.is_empty() { self.privileged.gpu_opps.clone() } else { GPU_CLOCKS.to_vec() };
         let gpu = row![
-            pick_list(&GPU_CLOCKS[..], Some(self.gpu_clock), Message::GpuClock).text_size(13),
+            pick_list(gpu_clocks, Some(self.gpu_clock), Message::GpuClock).text_size(13),
             text("MHz").size(13).color(ui::DIM),
             button(text("Apply at the next start").size(13)).padding([7, 14]).style(ui::pill(ui::GPU, false)).on_press(Message::ApplyGpu),
             run("5-minute stress test".into(), vec!["soak", "5"], ui::GPU, false),
@@ -1841,26 +1958,181 @@ impl Panel {
         .spacing(10)
         .align_y(Alignment::Center);
         column![
-            section("Power profile", "The tray's slider. Pressed here, a profile (also the one already set) puts back its CPU, memory and L3 clocks; the NPU, GPU and WiFi settings below stay.", self.power_row()),
-            section("CPU", "Governor and the highest clock each cluster may take.", column![row![text("governor").size(13).color(ui::DIM), gov].spacing(10).align_y(Alignment::Center), caps].spacing(10).into()),
-            section("Memory clock", "The rates the boot firmware trained at power-on.", rates("ram", &s.ram, ui::RAM)),
-            section("NPU", "Its working rate (the module clock itself stays at 1008).", rates("npu", &s.npu, ui::NPU)),
+            section(
+                "Power profile",
+                if s.mainline {
+                    "The tray's slider. Pressed here, a profile (also the one already set) puts back its CPU clocks (Linux 7.x: the memory and the L3 keep theirs); the NPU, GPU and WiFi settings below stay."
+                } else {
+                    "The tray's slider. Pressed here, a profile (also the one already set) puts back its CPU, memory and L3 clocks; the NPU, GPU and WiFi settings below stay."
+                },
+                self.power_row(),
+            ),
+            section(
+                "CPU",
+                "Governor and the highest clock each cluster may take; \"Lift the caps\" goes to the tested tops. The extreme steps are past them: off at every start and with every profile; on, they join the caps (picked by name) until the next restart. While they are in the device tree, throttling under heat starts a moment later.",
+                {
+                    let lbl = |t: &'static str| text(t).size(13).color(ui::DIM).width(110);
+                    let xrow: Element<'_, Message> = match s.boost {
+                        None => row![
+                            lbl("extreme steps"),
+                            text("not in this start's device tree").size(12).color(ui::DIM),
+                            run("add them to the device trees".into(), vec!["cpu-extreme", "trees", "add"], ui::BIG, false),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .into(),
+                        Some(on) => row![
+                            lbl("extreme steps"),
+                            run("off".into(), vec!["cpu-extreme", "off"], ui::BIG, !on),
+                            risky("CPU", format!("on: {}", extreme_names(&s.big.extreme, &s.little.extreme)), &["cpu-extreme", "on", "--force"],
+                                  if s.mainline {
+                                      "Past the tested limit: Linux 7.x's tree has the A55's 2184 MHz as a boost step; with the A76 at 2600 a program crashed within minutes under 7-Zip and a GPU benchmark (on 7.3 at 12 and 18.7 min, 2026-12-05). On until the next restart or profile: then pick it in the caps above."
+                                  } else {
+                                      "Past the tested limit: A76 2678 MHz @ 1460 mV ran 30 minutes on its own but reached 75 °C within 151 s with the whole chip loaded; A55 2288 @ 1460 mV gave 7-Zip errors within 5 minutes; 2236 @ 1340 mV was never tried. On until the next restart or profile: then pick them in the caps above."
+                                  },
+                                  ui::HOT, on),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .into(),
+                    };
+                    column![row![text("governor").size(13).color(ui::DIM), gov].spacing(10).align_y(Alignment::Center), caps, xrow]
+                        .push_opt(self.confirm("CPU"))
+                        .spacing(10)
+                        .into()
+                }
+            ),
+            section(
+                "Memory clock",
+                if s.mainline {
+                    "Linux 7.x runs the memory at the clock the boot firmware trains at power-on: no rates to switch while it runs. Below, the clock it trains (rewritten in the SD card's boot firmware, applied at the next start)."
+                } else {
+                    "The rates the boot firmware trained at power-on; below, the clock it trains (rewritten in the SD card's boot firmware, applied at the next start)."
+                },
+                {
+                    let rb = self.gpu.ram_boot;
+                    column![
+                        rates("ram", &s.ram, ui::RAM),
+                        row![
+                            text("at power-on").size(13).color(ui::DIM).width(110),
+                            run("2136 (stock)".into(), vec!["ram-boot", "2136"], ui::RAM, rb == Some(2136)),
+                            risky("RAM", "2160 (past)".into(), &["ram-boot", "2160", "--force"],
+                                  "The boot firmware on the SD card is rewritten to train the memory at 2160 MHz at the next start: it started at 2160 on 2026-12-05, nothing more was tested. If the board does not start, the boot firmware has to be written back from another computer: the output below says how, and to copy the kept firmware off the board first. \"2136 (stock)\" puts the 2136 firmware back.",
+                                  ui::HOT, rb == Some(2160)),
+                            risky("RAM", "2184 (GPU locked)".into(), &["ram-boot", "2184", "--force"],
+                                  "The boot firmware on the SD card is rewritten to train the memory at 2184 MHz at the next start: it started on 2026-12-05, and the GPU locked up in a game minutes later. If the board does not start, the boot firmware has to be written back from another computer: the output below says how, and to copy the kept firmware off the board first. \"2136 (stock)\" puts the 2136 firmware back.",
+                                  ui::HOT, rb == Some(2184)),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    ]
+                    .push_opt(self.confirm("RAM"))
+                    .spacing(10)
+                    .into()
+                }
+            ),
+            if s.mainline {
+                // the clock chosen for the next start is the one marked
+                let chosen = sys::Rate { cur: s.npu_next.unwrap_or(s.npu.cur), ..s.npu.clone() };
+                section("NPU", "Its clock from the next start of a 7.x kernel (vipcore's npu_mhz): each step is a real clock.", rates("npu", &chosen, ui::NPU))
+            } else {
+                section("NPU", "Its working rate (the module clock itself stays at 1008).", rates("npu", &s.npu, ui::NPU))
+            },
+            if s.mainline {
+                section(
+                    "L3 cache (DSU)",
+                    "Linux 7.x has no DSU module yet: the L3 runs at its stock 780 MHz (the vendor's 6.6 kernel raises it with the load).",
+                    column![].into(),
+                )
+            } else {
             section(
                 "L3 cache (DSU)",
                 "Stock 780 MHz, or a module that raises it: with the load (to the bin max, or with the validated 1352 on top), or fixed at 1352.",
+                column![
                 row![
                     run("stock 780".into(), vec!["dsu", "stock"], ui::DSU, dsu.is_empty() || dsu == "none"),
                     run("with the load".into(), vec!["dsu", "dyn"], ui::DSU, dsu == "dsu_dyn" && rung.is_none()),
                     run("with the load + 1352".into(), vec!["dsu", "dynoc"], ui::DSU, dsu == "dsu_dyn" && rung == Some(1352)),
                     run("fixed 1352".into(), vec!["dsu", "1352"], ui::DSU, dsu == "dsu_oc" && self.privileged.dsu_mhz == Some(1352)),
+                    risky("DSU", "fixed 1560 (past)".into(), &["dsu", "1560", "--force"],
+                          "DSU 1560 MHz @ 1300 mV held 30 minutes with the CPU at Balanced's caps; with both clusters at their tops and the GPU loaded, a program crashed at 248 s (2026-12-05). Until the next restart or profile.",
+                          ui::HOT, dsu == "dsu_oc" && self.privileged.dsu_mhz == Some(1560)),
                 ]
                 .spacing(8)
+                .wrap(),
+                ]
+                .push_opt(self.confirm("DSU"))
+                .spacing(10)
                 .into()
+            )
+            },
+            section(
+                "Interconnect (NSI) and memory bus (MBUS)",
+                "NSI connects the CPU, GPU, NPU, display and memory: at 800 MHz the GPU ran about 7 % and the NPU about 6 % faster (measured on 6.6). At every start, the kernel sets it before USB and WiFi start (the vendor's 6.6, and Linux 7.3 from t13 on) (10 minutes of full load with SSD and WiFi traffic ran clean). Switched now, it drops the WiFi until the next restart: those buttons ask first. A crash or forced restart at 800 or above can hang the board until the power is unplugged. MBUS at 480 and 712 made no difference; 1068 hung the board.",
+                {
+                    let g = &self.gpu;
+                    let (n, m) = (g.nsi_mhz, g.mbus_mhz);
+                    let lbl = |t: &'static str| text(t).size(13).color(ui::DIM).width(110);
+                    const NSI_1068: &str = "NSI 1068 MHz hung the board within seconds on 2026-12-05 (the serial console went silent). If it hangs again, unplug the power: the next start is back at the setting above.";
+                    const MBUS_712: &str = "MBUS 712 MHz comes from the memory PLL: it held 5 minutes of full load on 2026-12-06 and made no measurable difference; nothing longer was tried. If the board stops answering, unplug the power.";
+                    const MBUS_1068: &str = "MBUS 1068 MHz hung the board the moment it was switched on 2026-12-06 (the screen went blue). If it hangs again, unplug the power: the next start is back at 600.";
+                    const NSI_LIVE: &str = "Switched while the board runs, NSI dropped the WiFi until a restart (2026-12-05 and 12-06; the network still showed as connected). \"At every start\" sets it before USB and WiFi start instead.";
+                    let mut col = column![
+                        row![
+                            lbl("at every start"),
+                            run("600 (stock)".into(), vec!["nsi", "boot", "600"], ui::DSU, g.nsi_boot == Some(600)),
+                            if s.mainline {
+                                // one run on 7.3 so far: its own confirm, and its own choice (a7a-clock nsi boot 800 --7x)
+                                risky("NSI", "800".into(), &nsi_800_args(g, true),
+                                      "NSI at 800 MHz from every start, in every tree of the board: the vendor's 6.6 kernel and the 7.3 kernels from t13 on. On 7.3 it held 10 minutes of full load and a warm restart on this board (2026-12-10, t13); the speed-ups (GPU about 7 %, NPU about 6 %) were measured on 6.6. If 7.3 does not start, unplug the power and pick 6.6 in the boot menu (it starts at 800 too: on 6.6 that held 10 minutes of full load); \"600 (stock)\" puts every tree back.",
+                                      ui::WARN, g.nsi_boot == Some(800))
+                            } else {
+                                run("800".into(), nsi_800_args(g, false), ui::DSU, g.nsi_boot == Some(800))
+                            },
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        row![
+                            lbl("NSI now"),
+                            risky("NSI", "600".into(), &["nsi", "600", "--force"], NSI_LIVE, ui::WARN, n == Some(600)),
+                            risky("NSI", "800".into(), &["nsi", "800", "--force"], NSI_LIVE, ui::WARN, n == Some(800)),
+                            risky("NSI", "1068 (hung)".into(), &["nsi", "1068", "--force"], NSI_1068, ui::HOT, n == Some(1068)),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        row![
+                            lbl("MBUS now"),
+                            run("400".into(), vec!["mbus", "400"], ui::DSU, m == Some(400)),
+                            run("480".into(), vec!["mbus", "480"], ui::DSU, m == Some(480)),
+                            run("600 (stock)".into(), vec!["mbus", "600"], ui::DSU, m == Some(600)),
+                            risky("NSI", "712 (no gain)".into(), &["mbus", "712", "--force"], MBUS_712, ui::WARN, m == Some(712)),
+                            risky("NSI", "1068 (hung)".into(), &["mbus", "1068", "--force"], MBUS_1068, ui::HOT, m == Some(1068)),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(8);
+                    col = col.push_opt(self.confirm("NSI"));
+                    col.push(text(bus_now(g)).size(12).color(ui::DIM))
+                    .into()
+                }
             ),
-            section("GPU clock", "A boot entry with the clock and its voltage; the board starts with it after a restart.", gpu.into()),
+            section(
+                "GPU clock",
+                if s.mainline {
+                    "The GPU driver's top clock from the next start of a 7.x kernel, at the voltage of the device tree's table (the vendor's 6.6 kernel keeps its boot entry's); below it the GPU steps down when hot. 1152 ran games best on this board (1200 held at 960 mV, no better)."
+                } else {
+                    "A boot entry with the clock and its voltage; the board starts with it after a restart. 1152 ran games best on this board (1200 held at 960 mV, no better); above 1200 it asks first: 1296 froze Vice City."
+                },
+                column![gpu].push_opt(self.confirm("GPU")).spacing(10).into()
+            ),
             section(
                 "Presets",
-                "The clock panel's four presets (CPU caps, memory, L3 together).",
+                if s.mainline {
+                    "The clock panel's four presets: on Linux 7.x the CPU caps only (the memory and the L3 keep their clocks)."
+                } else {
+                    "The clock panel's four presets (CPU caps, memory, L3 together)."
+                },
                 row![
                     run("eco".into(), vec!["profile", "eco"], ui::DSU, false),
                     run("balanced".into(), vec!["profile", "balanced"], ui::GOOD, false),
@@ -1906,6 +2178,21 @@ impl Panel {
         ]
         .spacing(14)
         .into()
+    }
+
+    /// the confirm row of a setting past the tested limit, in the section that asked
+    fn confirm(&self, section: &'static str) -> Option<Element<'_, Message>> {
+        let (sec, args, warn) = self.armed.as_ref()?;
+        (*sec == section).then(|| {
+            row![
+                text(format!("a7a-clock {}: {warn}", args.join(" "))).size(12).color(ui::WARN).width(Fill),
+                button(text("Set it anyway").size(13)).padding([7, 14]).style(ui::pill(ui::HOT, false)).on_press(Message::Run(args.clone())),
+                button(text("Cancel").size(13)).padding([7, 14]).style(ui::pill(ui::DIM, false)).on_press(Message::Arm(None)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
+        })
     }
 
     fn power_row(&self) -> Element<'_, Message> {
@@ -2195,7 +2482,7 @@ impl Panel {
         let e = &self.prefs_edit;
         let instructions = section(
             "Instructions",
-            "Added to what the model is told before every question, here and by voice. For example: answer in two sentences; use metric units.",
+            "Added to what the model is told before every question, here and by voice. For example: answer in two sentences; use metric units. It is also told today\u{2019}s date, in the board\u{2019}s time zone (System Settings, Date & Time).",
             text_editor(&self.instructions).on_action(Message::Instructions).height(110).size(13).padding(10).into(),
         );
 
@@ -2224,15 +2511,32 @@ impl Panel {
             folders.into(),
         );
 
+        // web search goes through SearXNG: this board's own (a7a-search, the guide's step 3), or another typed here (as
+        // typed: an address cleared and not saved yet is the board's own already, review)
+        let address = prefs::searxng_address(&e.searxng).unwrap_or_else(|| e.searxng.trim().to_string());
+        let (state, said) = guide::search_state(&self.search, &address);
+        let mut searx = row![
+            text_input("http://127.0.0.1:8888 (this board's own)", &e.searxng).on_input(Message::Searxng).padding(8).size(13).width(320).style(ui::input),
+            text(said).size(12).color(if state == guide::State::Done { ui::GOOD } else { ui::DIM }).width(Fill),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        if let Some(a) = guide::search_action(&self.search, &address) {
+            searx = searx.push(if self.search_busy { text("working…").size(12).color(ui::DIM).into() } else { small_button(a.label(), a.message()) });
+        }
         let web = section(
             "Web tools",
-            "Each one, while web tools is on (the switch above). Web search needs a SearXNG on this board (127.0.0.1:8888).",
-            row![
-                toggler(e.web_search).label("web search").on_toggle(Message::WebSearch).text_size(13).size(18),
-                toggler(e.fetch_url).label("read web pages").on_toggle(Message::FetchUrl).text_size(13).size(18),
-                toggler(e.weather).label("weather").on_toggle(Message::Weather).text_size(13).size(18),
+            "Each one, while web tools is on (the switch above). Web search goes through SearXNG, a search engine on this board that asks Google, Yahoo, DuckDuckGo and Mwmbl for each search, with no account or key (Getting started, step 3, has its settings). Leave the address empty for this board's own, or type another SearXNG's.",
+            column![
+                row![
+                    toggler(e.web_search).label("web search").on_toggle(Message::WebSearch).text_size(13).size(18),
+                    toggler(e.fetch_url).label("read web pages").on_toggle(Message::FetchUrl).text_size(13).size(18),
+                    toggler(e.weather).label("weather").on_toggle(Message::Weather).text_size(13).size(18),
+                ]
+                .spacing(24),
+                searx,
             ]
-            .spacing(24)
+            .spacing(10)
             .into(),
         );
 
@@ -2881,6 +3185,99 @@ fn label<'a>(s: &str, c: Color) -> Element<'a, Message> {
     .into()
 }
 
+/// push a row only when there is one (this iced has no push_maybe): the confirm rows
+trait PushOpt<'a> {
+    fn push_opt(self, e: Option<Element<'a, Message>>) -> Self;
+}
+impl<'a> PushOpt<'a> for Column<'a, Message> {
+    fn push_opt(self, e: Option<Element<'a, Message>>) -> Self {
+        match e {
+            Some(e) => self.push(e),
+            None => self,
+        }
+    }
+}
+
+/// A setting past the tested limit: pressed, it asks first (Message::Arm) in its section, with the warning beside
+/// "Set it anyway"; its label in the accent, filled while it is the setting in effect.
+fn risky<'a>(section: &'static str, label: String, args: &[&str], warn: &str, accent: Color, selected: bool) -> Element<'a, Message> {
+    button(text(label).size(13).color(if selected { ui::BG } else { accent }))
+        .padding([7, 14])
+        .style(ui::pill(accent, selected))
+        .on_press(Message::Arm(Some((section, args.iter().map(|a| a.to_string()).collect(), warn.to_string()))))
+        .into()
+}
+
+/// The interconnect's line under its buttons: the clocks now, how NSI got there, and what the next start brings.
+/// "By hand" only against a running tree that says otherwise: a tree without the NSI node (a 7.3 kernel) says nothing.
+fn bus_now(g: &sys::GpuStat) -> String {
+    if g.nsi_mhz.is_none() && g.mbus_mhz.is_none() {
+        return "the clocks need root to read (a7a-clock json)".into();
+    }
+    let how = match (g.nsi_mhz, g.nsi_dt) {
+        (Some(800), Some(800)) => " (set at start)",
+        (Some(n), Some(d)) if n != d => " (by hand until the next restart)",
+        _ => "",
+    };
+    let next = match (g.nsi_boot, g.nsi_dt) {
+        (Some(b), Some(d)) if b != d => format!(" · NSI {b} at every start after the next restart"),
+        // 800 chosen, but the running kernel's tree has no NSI setting (a 7.3 tree before t13): it stays at its own
+        (Some(800), None) => " · NSI 800 at every start: not in this kernel's device tree".into(),
+        _ => String::new(),
+    };
+    // Linux 7.x with 800 chosen for the vendor's trees only: said, since "600 (stock)" puts those back as well
+    let six = if g.nsi_boot == Some(600) && g.nsi_boot66 == Some(800) {
+        " · the vendor's 6.6 starts at 800 (\"600 (stock)\" puts it back too)"
+    } else if g.nsi_boot7x == Some(800) {
+        // on 6.6, 800 chosen for the 7.x trees as well
+        " · Linux 7.x starts at 800 too"
+    } else {
+        ""
+    };
+    let mhz = |v: Option<u32>| v.map(|v| format!("{v} MHz")).unwrap_or("on a source the panel does not know".into());
+    format!("now NSI {}{how} · MBUS {}{next}{six}", mhz(g.nsi_mhz), mhz(g.mbus_mhz))
+}
+
+/// The L3 card's two lines: the clock now (root's reading through `a7a-clock json`; dsu_dyn moves it with the load),
+/// else what the module was set to; below it, how the clock is set.
+fn dsu_card(p: &sys::Privileged, g: &sys::GpuStat, mainline: bool) -> (String, String) {
+    let how = match (p.dsu_module.as_str(), p.dsu_rung_mhz) {
+        ("dsu_dyn", Some(r)) => format!("with the load + {r}"),
+        ("dsu_dyn", None) => "with the load".to_string(),
+        ("dsu_oc", _) => "fixed".to_string(),
+        _ => String::new(),
+    };
+    let module = if mainline {
+        "stock (no module on Linux 7.x)".to_string()
+    } else if p.dsu_module.is_empty() || p.dsu_module == "none" {
+        "stock (no module)".to_string()
+    } else {
+        format!("module {}", p.dsu_module)
+    };
+    match g.dsu_mhz.or(p.dsu_mhz) {
+        Some(v) if how.is_empty() => (format!("{v} MHz"), module),
+        Some(v) => (format!("{v} MHz"), format!("{how} · {module}")),
+        None if how.is_empty() => ("—".into(), module),
+        None => (how, module),
+    }
+}
+
+/// The "800 at every start" button's command: on Linux 7.x the 7.x trees by name (--7x); on 6.6 the same when 800 was
+/// already chosen for them, so that pressing 800 again keeps that choice (a plain `nsi boot 800` withdraws it)
+fn nsi_800_args(g: &sys::GpuStat, mainline: bool) -> Vec<&'static str> {
+    if mainline || g.nsi_boot7x == Some(800) {
+        vec!["nsi", "boot", "800", "--7x"]
+    } else {
+        vec!["nsi", "boot", "800"]
+    }
+}
+
+/// The extreme (boost) steps of each cluster that has any, "A76 2678 · A55 2236/2288" (Linux 7.x: "A55 2184")
+fn extreme_names(big: &[u32], little: &[u32]) -> String {
+    let mhz = |v: &[u32]| v.iter().map(u32::to_string).collect::<Vec<_>>().join("/");
+    [("A76", big), ("A55", little)].iter().filter(|(_, v)| !v.is_empty()).map(|(n, v)| format!("{n} {}", mhz(v))).collect::<Vec<_>>().join(" · ")
+}
+
 fn boxed<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     container(content).padding(16).width(Fill).style(ui::card).into()
 }
@@ -3065,6 +3462,77 @@ fn main() -> iced::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_extreme_steps_name_only_the_clusters_that_have_them() {
+        assert_eq!(extreme_names(&[2678], &[2236, 2288]), "A76 2678 · A55 2236/2288");
+        assert_eq!(extreme_names(&[], &[2184]), "A55 2184");
+        assert_eq!(extreme_names(&[], &[]), "");
+    }
+
+    #[test]
+    fn every_section_with_a_setting_past_the_limit_shows_its_confirm_row() {
+        // a risky() button arms its section; a section that never asks self.confirm() hides "Set it anyway" (review 2026-12-06: the DSU's)
+        let src = include_str!("main.rs");
+        // armed by a risky() button, or straight from a message (the GPU's Apply)
+        let mut sections: Vec<&str> = src.match_indices("risky(\"").map(|(i, _)| &src[i + 7..])
+            .chain(src.match_indices("Arm(Some((\"").map(|(i, _)| &src[i + 11..]))
+            .filter_map(|r| r.split('"').next())
+            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_uppercase()))
+            .collect();
+        sections.sort_unstable();
+        sections.dedup();
+        assert!(sections.len() >= 5, "{sections:?}");
+        for s in sections {
+            assert!(src.contains(&format!("self.confirm(\"{s}\")")), "the {s} section has a risky button but no confirm row");
+        }
+    }
+
+    #[test]
+    fn the_l3_card_shows_the_clock_now_and_how_it_is_set() {
+        // The owner, 2026-12-10: "the dsu isnt displaying the clocks" (dsu_dyn showed "with the load" and no number)
+        let p = |m: &str, mhz, rung| sys::Privileged { dsu_module: m.into(), dsu_mhz: mhz, dsu_rung_mhz: rung, ..Default::default() };
+        let now = |mhz| sys::GpuStat { dsu_mhz: mhz, ..Default::default() };
+        let dynoc = p("dsu_dyn", None, Some(1352));
+        assert_eq!(dsu_card(&dynoc, &now(Some(1274)), false), ("1274 MHz".into(), "with the load + 1352 · module dsu_dyn".into()));
+        assert_eq!(dsu_card(&p("dsu_dyn", None, None), &now(Some(1040)), false), ("1040 MHz".into(), "with the load · module dsu_dyn".into()));
+        // without root's reading (no sudo drop-in): the old words, no made-up number
+        assert_eq!(dsu_card(&dynoc, &now(None), false), ("with the load + 1352".into(), "module dsu_dyn".into()));
+        assert_eq!(dsu_card(&p("dsu_oc", Some(1352), None), &now(None), false), ("1352 MHz".into(), "fixed · module dsu_oc".into()));
+        assert_eq!(dsu_card(&p("dsu_oc", Some(1352), None), &now(Some(1352)), false), ("1352 MHz".into(), "fixed · module dsu_oc".into()));
+        assert_eq!(dsu_card(&p("none", Some(780), None), &now(Some(780)), false), ("780 MHz".into(), "stock (no module)".into()));
+        // Linux 7.x: its own clock tree's number, not the 780 assumed
+        assert_eq!(dsu_card(&p("none", Some(780), None), &now(Some(1040)), true), ("1040 MHz".into(), "stock (no module on Linux 7.x)".into()));
+        assert_eq!(dsu_card(&p("none", Some(780), None), &now(None), true), ("780 MHz".into(), "stock (no module on Linux 7.x)".into()));
+    }
+
+    #[test]
+    fn the_interconnect_line_says_how_nsi_got_there_and_only_what_it_knows() {
+        let g = |nsi, mbus, boot, dt| sys::GpuStat { nsi_mhz: nsi, mbus_mhz: mbus, nsi_boot: boot, nsi_dt: dt, ..Default::default() };
+        assert_eq!(bus_now(&g(Some(800), Some(600), Some(800), Some(800))), "now NSI 800 MHz (set at start) · MBUS 600 MHz");
+        assert_eq!(bus_now(&g(Some(600), Some(600), Some(600), Some(600))), "now NSI 600 MHz · MBUS 600 MHz");
+        assert_eq!(bus_now(&g(Some(600), Some(600), Some(800), Some(800))), "now NSI 600 MHz (by hand until the next restart) · MBUS 600 MHz");
+        assert_eq!(bus_now(&g(Some(800), Some(600), Some(800), Some(600))),
+                   "now NSI 800 MHz (by hand until the next restart) · MBUS 600 MHz · NSI 800 at every start after the next restart");
+        // a 7.3 kernel: no NSI node in its tree, its own NSI rate: not "by hand"
+        assert_eq!(bus_now(&g(Some(100), Some(600), Some(600), None)), "now NSI 100 MHz · MBUS 600 MHz");
+        assert_eq!(bus_now(&g(Some(600), Some(600), Some(800), None)),
+                   "now NSI 600 MHz · MBUS 600 MHz · NSI 800 at every start: not in this kernel's device tree");
+        // one bus on a source a7a-gpu-stat does not name: the other still shown, and no "needs root"
+        assert_eq!(bus_now(&g(Some(600), None, Some(600), Some(600))), "now NSI 600 MHz · MBUS on a source the panel does not know");
+        // Linux 7.x with 800 chosen for the vendor's 6.6 trees only: "600 (stock)" would put those back too
+        let six = sys::GpuStat { nsi_mhz: Some(600), mbus_mhz: Some(600), nsi_boot: Some(600), nsi_dt: Some(600), nsi_boot66: Some(800), ..Default::default() };
+        assert_eq!(bus_now(&six), "now NSI 600 MHz · MBUS 600 MHz · the vendor's 6.6 starts at 800 (\"600 (stock)\" puts it back too)");
+        let both = sys::GpuStat { nsi_boot66: Some(800), ..g(Some(800), Some(600), Some(800), Some(800)) };
+        assert_eq!(bus_now(&both), "now NSI 800 MHz (set at start) · MBUS 600 MHz");
+        // on 6.6 with 800 chosen for the 7.x trees too: said, and the 800 button keeps it
+        let x = sys::GpuStat { nsi_boot7x: Some(800), ..g(Some(800), Some(600), Some(800), Some(800)) };
+        assert_eq!(bus_now(&x), "now NSI 800 MHz (set at start) · MBUS 600 MHz · Linux 7.x starts at 800 too");
+        assert_eq!(nsi_800_args(&x, false), vec!["nsi", "boot", "800", "--7x"]);
+        assert_eq!(nsi_800_args(&g(Some(800), Some(600), Some(800), Some(800)), false), vec!["nsi", "boot", "800"]);
+        assert_eq!(nsi_800_args(&g(Some(600), Some(600), Some(600), Some(600)), true), vec!["nsi", "boot", "800", "--7x"]);
+        assert_eq!(bus_now(&g(None, None, Some(600), None)), "the clocks need root to read (a7a-clock json)");
+    }
 
     #[test]
     fn an_online_assistant_is_shown_by_its_model_and_where_it_answers_from() {

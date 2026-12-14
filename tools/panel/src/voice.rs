@@ -143,7 +143,7 @@ pub struct Setup {
 
 impl Setup {
     /// None when `v` is not an object (no setup at work).
-    fn from_json(v: &Value) -> Option<Setup> {
+    pub(crate) fn from_json(v: &Value) -> Option<Setup> {
         v.as_object().map(|p| Setup {
             fraction: p.get("fraction").and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 1.0) as f32,
             step: p.get("step").and_then(Value::as_str).unwrap_or_default().to_string(),

@@ -30,9 +30,21 @@ if [ "$FLAV" = a7apvr ]; then
 else
   [ -f "$PAY/lib/modules/$REL/extra/pvrsrvkm.ko" ] || { echo "vendor flavour $REL without extra/pvrsrvkm.ko: run tools/build-extras.sh first"; exit 1; }
 fi
+# the standard image's device tree (the vendor's clocks and cooling) ships beside the package's own, so a standard
+# system stays standard through a kernel update (tools/standard-dtb.sh --payload; a7a-extlinux keeps the entry on it)
+# (A7A_STANDARD_DTB_SH: tests/test_rpm.py puts a stub here, its payloads carry no real device tree; standard-dtb.py
+# has its own tests). A re-wrap (tools/rewrap-rpm.sh: A7A_STANDARD_FROM_PAYLOAD=1) packages what the old package had,
+# the payload's tree or none (the September builds), never a new one: the files must come out the same
+STD=1
+if [ "${A7A_STANDARD_FROM_PAYLOAD:-0}" = 1 ]; then
+  [ -s "$PAY/boot/dtb-standard/allwinner/sun60i-a733-cubie-a7a.dtb" ] || STD=0
+else
+  bash "${A7A_STANDARD_DTB_SH:-$P/tools/standard-dtb.sh}" --payload "$PAY" || { echo "the standard device tree could not be made from $PAY"; exit 1; }
+  [ -s "$PAY/boot/dtb-standard/allwinner/sun60i-a733-cubie-a7a.dtb" ] || { echo "payload $PAY: no standard device tree"; exit 1; }
+fi
 step "$NAME $VER-$BUILD from $PAY (release string $REL, $(find "$PAY/lib/modules/$REL" -name '*.ko*' | wc -l) modules)"
 RPM=$(a7a_rpmbuild "$P/tools/rpm/kernel-a7a.spec" aarch64-linux "$NAME-*.rpm" \
   --define "a7a_name $NAME" --define "a7a_flavour $FLAV" --define "a7a_rel $REL" --define "a7a_ver $VER" \
-  --define "a7a_build $BUILD" --define "a7a_payload $PAY")
+  --define "a7a_build $BUILD" --define "a7a_payload $PAY" --define "a7a_standard $STD")
 step "done: $RPM ($(du -h "$RPM" | cut -f1))"
 a7a_rpm_summary "$RPM"

@@ -7,6 +7,10 @@ set -uo pipefail
 # the project directory: this script lives in tools/
 P=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd); W=$P/work; K=$W/kernel-6.6; PAY=$P/output/payload
 export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+# a module carries the paths of its sources (__FILE__ in its warnings and BUG lines): mapped away, or every image
+# would name the build machine's home directory (2026-12-13: the 1210 images' aic8800 modules did). The last
+# matching map wins: work/ first, then the rest of the project.
+export KCFLAGS="-ffile-prefix-map=$P/= -ffile-prefix-map=$W/="
 REL=$(cat $PAY/kernelrelease); EXTRA=$PAY/lib/modules/$REL/extra; mkdir -p "$EXTRA"
 step() { echo "== [$(date +%H:%M:%S)] $*"; }
 step "WiFi driver from BSP 1.4.6"

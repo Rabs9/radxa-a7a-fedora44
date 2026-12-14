@@ -4,7 +4,7 @@
 //! listener's status, the models on the card, the online assistants in the settings), so it is right however the
 //! owner got there, and each has the buttons that do it.
 
-use crate::{agent, prefs, ui, voice, Message, Panel, Tab};
+use crate::{agent, prefs, search, ui, voice, Message, Panel, Tab};
 use iced::widget::{button, checkbox, column, container, row, space, text, Column};
 use iced::{Alignment, Color, Element, Fill};
 use serde_json::{json, Value};
@@ -101,6 +101,83 @@ pub fn model_state(models: &[String], download: Option<f32>) -> (State, String) 
     }
 }
 
+/// Web search for the board's own model: SearXNG set up on the board and running (a7a-search), or another one the
+/// Assistant's settings name (`address`).
+pub fn search_state(s: &search::Status, address: &str) -> (State, String) {
+    if !address.is_empty() {
+        return (State::Done, format!("The assistant searches through the SearXNG at {address} (the Assistant's settings)."));
+    }
+    if !s.known {
+        return (State::Unknown, "Asking a7a-search…".into());
+    }
+    if !s.error.is_empty() {
+        return (State::ToDo, s.error.clone());
+    }
+    if let Some(p) = s.setup.as_ref() {
+        if !p.error.is_empty() {
+            return (State::ToDo, format!("Setting up stopped: {}. Set up web search tries again.", p.error.trim_end().trim_end_matches('.')));
+        }
+        return (State::Working, format!("Setting up: {} ({:.0}%)", p.step, p.fraction * 100.0));
+    }
+    if s.update {
+        return (State::ToDo, "A newer SearXNG came with an update: Set up web search installs it (the one on the board answers meanwhile).".into());
+    }
+    if !s.ready {
+        return (State::ToDo, "Not set up yet: Set up web search downloads SearXNG once (about 200 MB, a minute or two).".into());
+    }
+    if !s.running {
+        return (State::ToDo, "Set up, but not running: Turn on starts it, now and at every log-in.".into());
+    }
+    (State::Done, format!("SearXNG answers on this board ({}). Its settings: {}.", search::BOARD_URL, s.settings))
+}
+
+/// What web search's button does, where the guide and the Assistant's settings show one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SearchAction {
+    /// `a7a-search setup`: not set up, an update waiting, or a setup that stopped (set up again: review)
+    Setup,
+    /// `a7a-search on`: set up, not running
+    On,
+}
+
+impl SearchAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            SearchAction::Setup => "Set up web search",
+            SearchAction::On => "Turn on",
+        }
+    }
+
+    pub fn message(self) -> Message {
+        match self {
+            SearchAction::Setup => Message::SearchSetup,
+            SearchAction::On => Message::SearchOn,
+        }
+    }
+}
+
+/// The button web search's state calls for, if any: none while another SearXNG is named (`address`), before
+/// a7a-search has answered, when it cannot be asked, while a setup works, and when all is running.
+pub fn search_action(s: &search::Status, address: &str) -> Option<SearchAction> {
+    if !address.is_empty() || !s.known || !s.error.is_empty() || s.setting_up() {
+        return None;
+    }
+    if s.setup.is_some() || s.update || !s.ready {
+        return Some(SearchAction::Setup);
+    }
+    (!s.running).then_some(SearchAction::On)
+}
+
+/// What the guide says of SearXNG and of the settings a7a-search writes (tools/board/a7a-search says why each one).
+pub const SEARCH_ABOUT: &str = "The board's assistant searches the web through SearXNG, a search engine that runs on the board itself. For each search it asks Google, Yahoo, DuckDuckGo and Mwmbl and puts their answers together. It needs no account and no key, and keeps no history: only the words searched for leave the board. Without it, the assistant cannot look up news, events or prices.";
+pub const SEARCH_SETTINGS: [&str; 5] = [
+    "On this board only (127.0.0.1:8888): nothing else on your network can use it.",
+    "Engines: Google, Yahoo, DuckDuckGo and Mwmbl. Off: Bing, Brave (its links come back broken) and DuckDuckGo\u{2019}s other engine (it answers with a CAPTCHA).",
+    "Answers in JSON, which the assistant reads (SearXNG leaves that off by default); safe search moderate; no statistics.",
+    "Wikipedia stays off: it needs a way to reach you, sent to Wikimedia with each search (contact_url in the settings file, if you want it).",
+    "The settings file is ~/.config/a7a-search/settings.yml; your changes there stay. A SearXNG on another computer goes in the Assistant\u{2019}s settings instead.",
+];
+
 /// The online assistants that can answer (switched on, with a key), and the names the listener cannot wake for.
 pub fn online_state(online: &[prefs::Online], left_out: &[String]) -> (State, String) {
     let ready: Vec<String> = online.iter().filter(|o| o.on && !o.key.trim().is_empty()).map(|o| quoted(&o.name)).collect();
@@ -174,7 +251,7 @@ impl Panel {
             vs,
             vtext,
             column![
-                para("Plug a USB microphone into the board. What you say is heard on the board itself: nothing leaves it, except a question you put to a cloud assistant (step 3)."),
+                para("Plug a USB microphone into the board. What you say is heard on the board itself: nothing leaves it, except a question you put to a cloud assistant (step 4)."),
                 para(format!("Then say \u{201c}{wake}, volume up\u{201d} or \u{201c}{wake}, open firefox\u{201d}. Typing works too: \u{201c}{wake}, type hello world\u{201d}, \u{201c}{wake}, go to lemonde dot fr\u{201d}. The Voice tab lists every command, lets you add your own and change the wake phrase.")),
             ]
             .spacing(6)
@@ -202,6 +279,25 @@ impl Panel {
             mbuttons.into(),
         );
 
+        let (ss, stext) = search_state(&self.search, &self.prefs.searxng);
+        let mut sbuttons = row![].spacing(8);
+        if let Some(a) = search_action(&self.search, &self.prefs.searxng) {
+            sbuttons = sbuttons.push(primary(a.label(), (!self.search_busy).then_some(a.message())));
+        }
+        sbuttons = sbuttons.push(crate::small_button("Open the Assistant's settings", Message::GuideSettings));
+        let mut recommended = Column::new().spacing(4);
+        for s in SEARCH_SETTINGS {
+            recommended = recommended.push(bullet(s));
+        }
+        let web = step(
+            3,
+            "Web search for the board's assistant",
+            ss,
+            stext,
+            column![para(SEARCH_ABOUT), text("The settings it is set up with").size(13).font(ui::SEMIBOLD), recommended].spacing(8).into(),
+            sbuttons.into(),
+        );
+
         let (os, otext) = online_state(&self.prefs.online, &self.voice.left_out);
         let mut options = Column::new().spacing(6);
         for (p, about) in OPTIONS {
@@ -220,7 +316,7 @@ impl Panel {
             numbered = numbered.push(row![text(format!("{}.", i + 1)).size(13).width(18).color(ui::NPU), text(*s).size(13).width(Fill)].spacing(6));
         }
         let cloud = step(
-            3,
+            4,
             "A cloud assistant (free)",
             os,
             otext,
@@ -236,7 +332,7 @@ impl Panel {
         );
 
         let settings = step(
-            4,
+            5,
             "Settings worth a look",
             State::Optional,
             String::new(),
@@ -289,7 +385,7 @@ impl Panel {
                     .style(ui::tool_box),
             );
         }
-        page.push(voice).push(model).push(cloud).push(settings).into()
+        page.push(voice).push(model).push(web).push(cloud).push(settings).into()
     }
 }
 
@@ -357,6 +453,50 @@ mod tests {
         let mut e = status(true, true);
         e.error = "no microphone".into();
         assert_eq!(voice_state(&e, true).1, "Switched on, but: no microphone");
+    }
+
+    #[test]
+    fn the_search_step() {
+        let s = |ready, running| search::Status { ready, running, known: true, settings: "/home/radxa/.config/a7a-search/settings.yml".into(), ..Default::default() };
+        assert_eq!(search_state(&search::Status::default(), "").0, State::Unknown);
+        assert_eq!(search_state(&s(false, false), "").0, State::ToDo);
+        assert!(search_state(&s(false, false), "").1.contains("Set up web search"));
+        assert_eq!(search_state(&s(true, false), "").0, State::ToDo);
+        assert_eq!(search_state(&s(true, true), ""),
+                   (State::Done, "SearXNG answers on this board (http://127.0.0.1:8888). Its settings: /home/radxa/.config/a7a-search/settings.yml.".into()));
+        let mut w = s(false, false);
+        w.setup = Some(voice::Setup { fraction: 0.35, step: "installing its Python packages (150 MB)".into(), error: String::new() });
+        assert_eq!(search_state(&w, ""), (State::Working, "Setting up: installing its Python packages (150 MB) (35%)".into()));
+        w.setup = Some(voice::Setup { error: "could not download SearXNG: no connection to github.com".into(), ..Default::default() });
+        assert_eq!(search_state(&w, "").1, "Setting up stopped: could not download SearXNG: no connection to github.com. Set up web search tries again.");
+        assert_eq!(search_state(&search::Status::missing(search::NOT_INSTALLED), "").1, search::NOT_INSTALLED);
+        let mut u = s(false, true);
+        u.update = true;
+        assert!(search_state(&u, "").1.starts_with("A newer SearXNG came with an update"));
+        // another SearXNG in the settings: the board's own is not needed
+        let (st, said) = search_state(&s(false, false), "http://192.0.2.10:8888");
+        assert_eq!(st, State::Done);
+        assert!(said.contains("http://192.0.2.10:8888"));
+    }
+
+    #[test]
+    fn the_search_button() {
+        let s = |ready, running| search::Status { ready, running, known: true, ..Default::default() };
+        assert_eq!(search_action(&search::Status::default(), ""), None); // not asked yet
+        assert_eq!(search_action(&s(false, false), ""), Some(SearchAction::Setup));
+        assert_eq!(search_action(&s(true, false), ""), Some(SearchAction::On));
+        assert_eq!(search_action(&s(true, true), ""), None);
+        assert_eq!(search_action(&s(false, false), "http://192.0.2.10:8888"), None);
+        assert_eq!(search_action(&search::Status::missing(search::NOT_INSTALLED), ""), None);
+        // a setup that stopped, though what it left runs: set up again (review: no button was left)
+        let mut e = s(true, true);
+        e.setup = Some(voice::Setup { error: "SearXNG runs, but a search answered 500".into(), ..Default::default() });
+        assert_eq!(search_action(&e, ""), Some(SearchAction::Setup));
+        e.setup = Some(voice::Setup { fraction: 0.4, step: "installing".into(), error: String::new() });
+        assert_eq!(search_action(&e, ""), None); // at work
+        let mut u = s(false, true);
+        u.update = true;
+        assert_eq!(search_action(&u, ""), Some(SearchAction::Setup));
     }
 
     #[test]

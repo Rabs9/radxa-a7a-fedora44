@@ -44,6 +44,13 @@ the default (the previous default becomes entry 2, the fallback). Erasing remove
 mkdir -p %{buildroot}/boot %{buildroot}/usr/lib/linux-image-%{a7a_rel}/allwinner %{buildroot}/usr/lib/modules %{buildroot}/usr/lib/firmware
 cp "%{a7a_payload}/boot/Image-%{a7a_rel}" %{buildroot}/boot/vmlinuz-%{a7a_rel}
 cp "%{a7a_payload}"/boot/dtb/allwinner/*.dtb %{buildroot}/usr/lib/linux-image-%{a7a_rel}/allwinner/
+# the standard image's tree (the vendor's clocks and cooling: tools/standard-dtb.sh --payload), for the standard
+# image's boot entries and every later kernel's on such a system (a7a-extlinux). a7a_standard: tools/build-rpm.sh sets
+# it to 1 on every build; a re-wrap (tools/rewrap-rpm.sh) to what the old package had (0: the September builds)
+%if 0%{?a7a_standard}
+mkdir -p %{buildroot}/usr/lib/linux-image-%{a7a_rel}-standard/allwinner
+cp "%{a7a_payload}"/boot/dtb-standard/allwinner/sun60i-a733-cubie-a7a.dtb %{buildroot}/usr/lib/linux-image-%{a7a_rel}-standard/allwinner/
+%endif
 cp -a "%{a7a_payload}/lib/modules/%{a7a_rel}" %{buildroot}/usr/lib/modules/
 # the build symlink points into the laptop's source tree: useless on the board
 rm -f %{buildroot}/usr/lib/modules/%{a7a_rel}/build %{buildroot}/usr/lib/modules/%{a7a_rel}/source
@@ -89,6 +96,9 @@ fi
 %files
 /boot/vmlinuz-%{a7a_rel}
 /usr/lib/linux-image-%{a7a_rel}
+%if 0%{?a7a_standard}
+/usr/lib/linux-image-%{a7a_rel}-standard
+%endif
 /usr/lib/modules/%{a7a_rel}
 %ghost %attr(0644,root,root) /usr/lib/modules/%{a7a_rel}/modules.alias
 %ghost %attr(0644,root,root) /usr/lib/modules/%{a7a_rel}/modules.alias.bin

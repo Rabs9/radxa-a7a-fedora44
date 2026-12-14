@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+"""a7a-search: web search for the board's own assistant (the A7A Panel's Assistant and "hey assistant, ..."). It is
+SearXNG, a search engine that runs on the board itself: for each search it asks Google, Yahoo, DuckDuckGo and Mwmbl
+and puts their results together. It needs no account and no key, and keeps no history; only the search words leave
+the board, to those engines.
+
+  a7a-search setup     SearXNG (the version pinned below, from GitHub) and its Python packages, downloaded once into
+                       ~/.local/share/a7a-search (about 200 MB, a minute or two), the recommended settings when there
+                       are none, then on (as `on`) and checked: what the panel's "Set up web search" runs
+  a7a-search on | off  SearXNG now and at every log-in (the user service a7a-search.service), or neither
+  a7a-search serve     SearXNG itself, on 127.0.0.1:8888 (what the service runs)
+  a7a-search status    what the panel shows, as JSON: set up or not, running, the setup's progress
+  a7a-search check ["<words>"]  one search through it: how many results, which engines answered, which did not
+
+The recommended settings, in ~/.config/a7a-search/settings.yml (setup writes them when the file is not there; the
+owner's own changes stay, and removing the file brings these back at the next setup; `a7a-search off`, then `on`, to
+take a change):
+  - on this board only (127.0.0.1:8888): nothing else on the network can use it
+  - answers in JSON as well as HTML: the Assistant reads JSON, which SearXNG leaves off by default (a search then
+    answers 403)
+  - the engines: google cse, yahoo, duckduckgo web, mwmbl. Off: all four Bing engines (the owner's rule), brave (its
+    links come back cloaked, "http:///go/v1/...": searxng issue #6967), duckduckgo (its HTML page answers with a
+    CAPTCHA; "duckduckgo web" gets through). Measured from the owner's connection on 2026-11-25 and on the board on
+    2026-12-07
+  - safe search moderate; no request limiter (only the board asks it); no statistics; no image proxy
+  - wikipedia and wikidata need a contact address of the owner's (general.contact_url, sent to Wikimedia with each
+    search): they stay off until one is added
+"""
+import fcntl
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+DATA = HOME / ".local/share/a7a-search"
+CONFIG = HOME / ".config/a7a-search/settings.yml"
+SRC = DATA / "searxng"
+VENV = DATA / "venv"
+READY = DATA / "ready.json"
+PROGRESS = DATA / "progress.json"
+LOCK = DATA / "setup.lock"
+LOG = DATA / "setup.log"
+UNIT = "a7a-search.service"
+HOST, PORT = "127.0.0.1", 8888
+URL = f"http://{HOST}:{PORT}"
+REPO = "https://github.com/searxng/searxng.git"
+# SearXNG of 2026-11-19: its own requirements.txt pins every package it needs (all of them came as wheels for the
+# board's Python 3.14 on 2026-12-07, so nothing is compiled); the server is its requirements-server.txt's
+COMMIT = "368baa340d87428a4a30077b2b0531032906b811"
+SERVER = ["granian==2.8.7"]
+# measured on the board 2026-12-07: the source 31 MB, the venv 146 MB, pip's cache; and room kept spare on top
+NEED = 300 << 20
+UA = "Mozilla/5.0 (X11; Linux aarch64) a7a-search"
+# git's and pip's words for a board that cannot reach github.com or pypi.org
+OFFLINE = ("Could not resolve host", "Failed to connect", "Connection timed out", "Network is unreachable",
+           "No route to host", "Connection refused", "Failed to establish a new connection",
+           "Temporary failure in name resolution", "Name or service not known", "Read timed out", "ProxyError")
+
+
+def tell(text: str) -> None:
+    """Printed for whoever started us; the panel may have closed, and setup goes on without it."""
+    try:
+        print(text, flush=True)
+    except OSError:
+        pass
+
+
+def write_json(path: Path, value) -> None:
+    """Whole or not at all: a reader (the panel) never sees half a file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(value, indent=1, ensure_ascii=False) + "\n")
+    tmp.replace(path)
+
+
+def read_json(path: Path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def held(path: Path) -> bool:
+    """Someone holds the lock on `path` (setup, while it runs)."""
+    try:
+        with open(path) as f:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return False
+
+
+def progress(fraction: float, step: str) -> None:
+    write_json(PROGRESS, {"fraction": round(fraction, 3), "step": step, "pid": os.getpid()})
+
+
+def python_version() -> str:
+    return f"{sys.version_info.major}.{sys.version_info.minor}"
+
+
+def installed() -> bool:
+    """A SearXNG that can run: the marker setup writes last names this Python (the venv's python is the system's:
+    after a Fedora update to another Python its packages are not found), and the source and the venv are on disk. It
+    may be an older version than this package's (ready)."""
+    r = read_json(READY)
+    return (isinstance(r, dict) and r.get("python") == python_version() and (VENV / "bin" / "python").exists()
+            and (SRC / "searx" / "webapp.py").exists())
+
+
+def ready() -> bool:
+    """Set up for this version: installed, and the marker names this package's SearXNG and server."""
+    r = read_json(READY)
+    return installed() and r.get("commit") == COMMIT and r.get("packages") == SERVER
+
+
+def systemctl(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=60)
+
+
+# ---------------------------------------------------------------- the settings
+
+def settings_text(secret: str) -> str:
+    """The recommended settings (the module's docstring says why each one); `secret` signs SearXNG's cookies (it
+    refuses to start with its own example key)."""
+    return f"""\
+# SearXNG for the board's assistant (a7a-search): the recommended settings, written by `a7a-search setup` when this
+# file was not there. Your own changes stay; remove the file and run `a7a-search setup` (the panel's "Set up web
+# search") to get these back. After a change: `a7a-search off`, then `a7a-search on`.
+# Everything not named here is SearXNG's default (searx/settings.yml in ~/.local/share/a7a-search/searxng).
+use_default_settings:
+  engines:
+    # Bing: none of its four engines
+    remove: ["bing", "bing images", "bing news", "bing videos"]
+
+general:
+  instance_name: "A7A search"
+  # no statistics of the searches
+  enable_metrics: false
+  # wikipedia and wikidata need a way to reach you, sent to Wikimedia with each search: put a web page or a
+  # mailto: address of yours here to turn them on
+  # contact_url: ""
+
+search:
+  # 0 off, 1 moderate, 2 strict
+  safe_search: 1
+  autocomplete: ""
+  # json: what the assistant reads (SearXNG's default is html only, and a search for json then answers 403)
+  formats: [html, json]
+
+server:
+  # this board only: nothing else on the network can reach it
+  bind_address: "{HOST}"
+  port: {PORT}
+  secret_key: "{secret}"
+  # only the board asks it: no request limiter (it would need a Valkey server)
+  limiter: false
+  public_instance: false
+  image_proxy: false
+
+engines:
+  # links come back cloaked ("http:///go/v1/..."; searxng issue #6967)
+  - name: brave
+    disabled: true
+  # its HTML page answers with a CAPTCHA ("duckduckgo web" below gets through)
+  - name: duckduckgo
+    disabled: true
+  # the ones that answered from here (2026-11-25 and 2026-12-07), beside google cse (on by default)
+  - name: duckduckgo web
+    disabled: false
+  - name: yahoo
+    disabled: false
+  - name: mwmbl
+    disabled: false
+"""
+
+
+def write_settings() -> bool:
+    """The recommended settings into CONFIG when there is no file there (True); the owner's own file stays (False).
+    Mode 600: the file holds the secret key."""
+    if CONFIG.exists():
+        return False
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG.with_name(CONFIG.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(settings_text(secrets.token_urlsafe(32)))
+    tmp.replace(CONFIG)
+    return True
+
+
+# ---------------------------------------------------------------- setup
+
+def failed(what: str, code: int, site: str) -> str:
+    """Why git or pip stopped, in words: no internet (a first run may well be offline), or its own last error line."""
+    try:
+        said = LOG.read_text(errors="replace")
+    except OSError:
+        said = ""
+    lines = [line.strip() for line in said.splitlines() if line.strip()]
+    errors = [line for line in lines if line.startswith(("ERROR:", "fatal:", "error:"))]
+    last = errors[-1] if errors else lines[-1] if lines else f"exit {code}"
+    # (pip's retries leave these words in the log also when its last error is another: that error is said too, review)
+    if any(w in said for w in OFFLINE):
+        return (f"could not download {what}: the connection to {site} failed ({last}). Is the board on the internet? "
+                "Connect, then try again")
+    return f"downloading {what} failed ({last}); the whole answer is in {LOG}"
+
+
+def head(d: Path) -> str:
+    """The commit checked out in `d`, "" when there is none."""
+    if not (d / ".git").exists():
+        return ""
+    r = subprocess.run(["git", "-C", str(d), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=60)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def fetch(log) -> None:
+    """SearXNG's source at COMMIT into SRC. Fetched by the commit itself: git checks every object it receives against
+    it, so what arrives is that version or nothing. Made beside the old one and moved into place whole. The branch is
+    named master, the name SearXNG looks for when it works out its version."""
+    if head(SRC) == COMMIT:
+        return
+    new = SRC.with_name("searxng.new")
+    shutil.rmtree(new, ignore_errors=True)
+    new.mkdir(parents=True)
+    for args in (["init", "-q"], ["fetch", "-q", "--depth", "1", REPO, COMMIT], ["checkout", "-q", "-B", "master", "FETCH_HEAD"]):
+        try:
+            r = subprocess.run(["git", "-C", str(new), *args], stdout=log, stderr=log, timeout=900)
+        except FileNotFoundError:
+            raise RuntimeError("git is not installed (sudo dnf install git-core), and setup downloads SearXNG with it") from None
+        except subprocess.TimeoutExpired:
+            shutil.rmtree(new, ignore_errors=True)
+            raise RuntimeError("downloading SearXNG took more than 15 minutes and was stopped: try again") from None
+        if r.returncode:
+            log.flush()
+            shutil.rmtree(new, ignore_errors=True)
+            raise RuntimeError(failed("SearXNG", r.returncode, "github.com"))
+    if head(new) != COMMIT:
+        shutil.rmtree(new, ignore_errors=True)
+        raise RuntimeError("the download is not the SearXNG this setup knows: try again")
+    shutil.rmtree(SRC, ignore_errors=True)
+    new.rename(SRC)
+
+
+def install(log) -> None:
+    """A venv with the packages SearXNG's requirements.txt pins and its server (SERVER), wheels only (nothing to
+    compile on the board). Made beside the old one and moved into place whole; the venv's scripts keep the old path
+    in their first line, so the server runs as `python -m granian` (serve)."""
+    new = VENV.with_name("venv.new")
+    shutil.rmtree(new, ignore_errors=True)
+    subprocess.run([sys.executable, "-m", "venv", str(new)], check=True, stdout=log, stderr=log, timeout=300)
+    try:
+        r = subprocess.run([str(new / "bin" / "python"), "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
+                            "--no-input", "--only-binary=:all:", "-r", str(SRC / "requirements.txt"), *SERVER],
+                           stdout=log, stderr=log, timeout=1800)
+    except subprocess.TimeoutExpired:
+        shutil.rmtree(new, ignore_errors=True)
+        raise RuntimeError("installing SearXNG's packages took more than 30 minutes and was stopped: try again") from None
+    if r.returncode:
+        log.flush()
+        shutil.rmtree(new, ignore_errors=True)          # its room back, on a small card
+        raise RuntimeError(failed("SearXNG's packages", r.returncode, "pypi.org"))
+    READY.unlink(missing_ok=True)
+    shutil.rmtree(VENV, ignore_errors=True)
+    new.rename(VENV)
+
+
+def get(path: str, timeout: float = 5.0) -> tuple[int, bytes]:
+    """GET `path` from SearXNG: (status, body); status 0 when nothing answers. A browser's User-Agent: SearXNG gives
+    curl's no results."""
+    req = urllib.request.Request(URL + path, headers={"User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        body = e.read()
+        e.close()
+        return e.code, body
+    except (OSError, ValueError):
+        return 0, b""
+
+
+def answers(wait: float = 90.0) -> str:
+    """"" once SearXNG answers a search in JSON, else why not: it did not start (the service failed, or nothing
+    answers within `wait` seconds), or it answers but not in JSON (403: the settings' search.formats lacks json)."""
+    end = time.time() + wait
+    while time.time() < end:
+        if get("/healthz", 2.0)[0] == 200:
+            code, _ = get("/search?format=json&q=fedora", 30.0)
+            if code == 200:
+                return ""
+            if code == 403:
+                return (f"SearXNG runs, but does not answer in JSON, which the assistant reads: {CONFIG} needs json "
+                        "under search: formats: (remove the file and set up again for the recommended settings)")
+            return f"SearXNG runs, but a search answered {code or 'nothing'}: journalctl --user -u {UNIT}"
+        if systemctl("is-failed", UNIT).stdout.strip() == "failed":
+            break
+        time.sleep(1)
+    return f"SearXNG did not start: journalctl --user -u {UNIT} says why"
+
+
+def setup() -> int:
+    """SearXNG at COMMIT, its packages, the recommended settings when there are none, then on and checked; the
+    progress for the panel in PROGRESS. One at a time (LOCK); what git and pip print goes to LOG, not to the caller,
+    who may have gone (the panel closed). Already set up, it only starts it and checks it again."""
+    DATA.mkdir(parents=True, exist_ok=True)
+    lock = open(LOCK, "a+")
+    # a second's tries: status (the panel asks every second or two) holds the lock for a moment to look (review)
+    for _ in range(10):
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            time.sleep(0.1)
+    else:
+        lock.close()
+        tell("setup is already running")
+        return 1
+    log = open(LOG, "w")
+    try:
+        progress(0.0, "starting")                   # an error a setup before left is gone from now on
+        if not ready():
+            free = shutil.disk_usage(DATA).free
+            if free < NEED:
+                raise RuntimeError(f"not enough space on the card: {free >> 20} MB free, setting up needs about "
+                                   f"{NEED >> 20} MB. Free some space, then try again")
+            progress(0.02, "downloading SearXNG (30 MB)")
+            fetch(log)
+            progress(0.35, "installing its Python packages (150 MB)")
+            install(log)
+            write_json(READY, {"commit": COMMIT, "packages": SERVER, "python": python_version(), "at": time.strftime("%F %T")})
+        progress(0.85, "writing the recommended settings")
+        wrote = write_settings()
+        progress(0.9, "starting it")
+        why = start(restart=True)
+        if why:
+            raise RuntimeError(why)
+        progress(0.95, "checking that it answers")
+        why = answers()
+        if why:
+            raise RuntimeError(why)
+        tell(f"web search is set up: SearXNG answers on {URL}, now and at every log-in"
+             + (f" (the recommended settings are in {CONFIG})" if wrote else f" (with your settings in {CONFIG})"))
+        return 0
+    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+        tell(f"setup failed: {e} (more in {LOG})")
+        write_json(PROGRESS, {"fraction": 0.0, "step": "", "error": str(e), "pid": os.getpid()})
+        return 1
+    finally:
+        cur = read_json(PROGRESS)
+        if not (isinstance(cur, dict) and cur.get("error")):
+            PROGRESS.unlink(missing_ok=True)
+        log.close()
+        lock.close()
+
+
+# ---------------------------------------------------------------- the panel's commands
+
+def start(restart: bool = False) -> str:
+    """Enabled at every log-in and running now; with `restart`, a running one is started again, so it takes new
+    settings, source and venv (setup: `enable --now` leaves a running service as it is, review). "" when it is, else
+    why not."""
+    systemctl("reset-failed", UNIT)
+    for args in (("enable", UNIT), ("restart" if restart else "start", UNIT)):
+        r = systemctl(*args)
+        if r.returncode:
+            return f"could not start {UNIT}: {(r.stderr or r.stdout).strip() or f'systemctl exit {r.returncode}'}"
+    return ""
+
+
+def on() -> str:
+    """Started now and at every log-in (an install of an older version too: setup updates it); "" when it was, else
+    why not. An error a setup left is cleared once it runs: Turn on fixed what it said (review)."""
+    if not installed():
+        return "web search is not set up yet: a7a-search setup (the panel's Set up web search)"
+    why = start()
+    if why:
+        return why
+    cur = read_json(PROGRESS)
+    if isinstance(cur, dict) and cur.get("error") and not held(LOCK):
+        PROGRESS.unlink(missing_ok=True)
+    tell(f"on: SearXNG on {URL}, now and at every log-in")
+    return ""
+
+
+def off() -> str:
+    r = systemctl("disable", "--now", UNIT)
+    if r.returncode:
+        return f"could not stop {UNIT}: {(r.stderr or r.stdout).strip() or f'systemctl exit {r.returncode}'}"
+    tell("off: the assistant has no web search until it is on again")
+    return ""
+
+
+def status() -> dict:
+    """The panel's view. A progress file without an error whose setup no longer runs was left by a setup that was
+    killed: said as an error, so the panel offers Set up again rather than a bar that never moves."""
+    prog = read_json(PROGRESS)
+    if isinstance(prog, dict) and not prog.get("error") and not held(LOCK):
+        # read again: a setup that ended between the two reads removed its file before it let go of the lock (review)
+        prog = read_json(PROGRESS)
+        if isinstance(prog, dict) and not prog.get("error"):
+            prog = {"fraction": 0.0, "step": "", "error": "the setup stopped before it finished: set up again"}
+    return {
+        "ready": ready(),
+        # an older SearXNG than this package's, still answering until a setup updates it
+        "update": installed() and not ready(),
+        "running": systemctl("is-active", UNIT).stdout.strip() == "active",
+        "enabled": systemctl("is-enabled", UNIT).stdout.strip() == "enabled",
+        "url": URL,
+        "settings": str(CONFIG),
+        "setup": prog if isinstance(prog, dict) else None,
+    }
+
+
+def serve() -> int:
+    """SearXNG on HOST:PORT through granian (its server), from the source directory with the settings in CONFIG
+    (the recommended ones written first when the file is gone); an older version than this package's too, until a
+    setup updates it (a package update must not end web search at the next log-in, review). Not set up: said, and
+    exit 0, so the service does not start again and again."""
+    if not installed():
+        tell("web search is not set up yet: a7a-search setup (the panel's Set up web search)")
+        return 0
+    write_settings()
+    env = {**os.environ, "SEARXNG_SETTINGS_PATH": str(CONFIG), "PYTHONPATH": str(SRC)}
+    os.chdir(SRC)
+    python = str(VENV / "bin" / "python")
+    # one process, a few threads: one owner asks, and granian's default (512 threads) warns about the 8 cores
+    os.execve(python, [python, "-m", "granian", "--interface", "wsgi", "--host", HOST, "--port", str(PORT),
+                       "--workers", "1", "--blocking-threads", "4", "searx.webapp:app"], env)
+    return 1
+
+
+def check(words: str) -> int:
+    """One search through SearXNG, as the assistant makes it: how many results, which engines gave them, which did
+    not answer."""
+    code, body = get("/search?" + urllib.parse.urlencode({"format": "json", "language": "en", "q": words}), 40.0)
+    if code != 200:
+        tell(f"no answer from {URL} ({code or 'nothing listens'}): a7a-search status")
+        return 1
+    try:
+        d = json.loads(body)
+    except ValueError:
+        tell("SearXNG answered, but not in JSON")
+        return 1
+    res = d.get("results") or []
+    count: dict[str, int] = {}
+    for x in res:
+        for e in x.get("engines") or []:
+            count[e] = count.get(e, 0) + 1
+    tell(f"{len(res)} results for {words!r}; from " + (", ".join(f"{e} {n}" for e, n in sorted(count.items())) or "none"))
+    down = d.get("unresponsive_engines") or []
+    if down:
+        tell("did not answer: " + ", ".join(" ".join(map(str, e)) for e in down))
+    for x in res[:5]:
+        tell(f"  {x.get('title', '')[:70]} | {x.get('url', '')[:80]}")
+    return 0
+
+
+def main(argv=None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    cmd = args[0] if args else ""
+    if cmd == "setup":
+        return setup()
+    if cmd in ("on", "off"):
+        why = on() if cmd == "on" else off()
+        if why:
+            tell(why)
+        return 1 if why else 0
+    if cmd == "serve":
+        return serve()
+    if cmd == "status":
+        tell(json.dumps(status(), ensure_ascii=False))
+        return 0
+    if cmd == "check":
+        return check(" ".join(args[1:]) or "fedora on the radxa cubie a7a")
+    tell(__doc__.split("\n\n")[1] if cmd in ("-h", "--help", "help") else f"usage: a7a-search setup | on | off | serve | status | check [words]")
+    return 0 if cmd in ("-h", "--help", "help") else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

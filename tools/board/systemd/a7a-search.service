@@ -1,0 +1,16 @@
+# /usr/lib/systemd/user/a7a-search.service (a7a-board-tools): SearXNG, the web search of the board's assistant
+# (tools/board/a7a-search), on 127.0.0.1:8888. Off until `a7a-search on` or its setup (the panel's "Set up web search")
+# enables it. Not set up yet, it says so and exits 0, so it does not start again and again. A failure that stays (the
+# settings do not read, the port is taken) stops it after 5 starts in 5 minutes; `a7a-search on` resets that.
+[Unit]
+Description=Web search for the board's assistant (SearXNG, a7a-search)
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+ExecStart=/usr/local/bin/a7a-search serve
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

@@ -27,6 +27,14 @@ HOST=${A7A_LLM_HOST:-127.0.0.1}
 # llama.cpp lets us have both: -t for generation, -tb for batch/prompt.
 THREADS=${A7A_LLM_THREADS:-2}
 THREADS_BATCH=${A7A_LLM_THREADS_BATCH:-8}
+# The conversation's memory (the KV cache) in 8-bit, not llama.cpp's 16-bit: writing slows down as the conversation
+# grows (every new token reads all of it), and the A76s read 8-bit much faster. MEASURED 2026-12-07 (llama-bench -d,
+# b10816 for this CPU, 2 threads on the A76 pair, tokens/s at 0 / 700 / 1400 tokens of conversation):
+#   f16  3.83 / 2.11 / 1.42      q8_0  3.99 / 3.05 / 2.25
+# The Assistant's questions start around 700 (its instructions and tools) and a web search's answer near 1400. It
+# needs flash attention (fa_for), and a model whose attention heads divide by 32 (Qwen3-4B and Ling: 128; another
+# that does not starts with "FAILED": A7A_LLM_KV=f16). A7A_LLM_KV=f16 for the old memory.
+KV=${A7A_LLM_KV:-q8_0}
 # 8192: the Assistant's tool list, three exchanges and a few tool results overflowed 4096 (review, 2026-11-17); the
 # memory is reserved at start (about 1.2 GB for the 4B model), the speed depends on what is actually used. The
 # Assistant tab's settings may ask for another ("context" in a7a-panel's assistant.json: 4096, 8192 or 16384);
@@ -48,9 +56,9 @@ CTX=${CTX:-8192}
 # The DEFAULT is the small dense model, not the fast one. Ling-mini-2.0 is nearly
 # twice as fast (6.63 vs 3.33 tok/s generation, 25.9 vs 17.6 prompt) because it reads
 # only ~1.43B of its 16B params per token - but it is 9.0GB on a 12GB board with no
-# swap, and it locked the board up twice on 2026-08-13 with a desktop running.
-# Speed is not worth a default that can wedge the machine.
-#   A7A_LLM_MODEL=inclusionAI_Ling-mini-2.0-Q4_0.gguf   # the fast one, headless only
+# swap, and it locked the board up twice on 2026-08-13 with a desktop running (copied
+# into memory by the repacking; it now runs from its file: memory_plan).
+#   A7A_LLM_MODEL=inclusionAI_Ling-mini-2.0-Q4_0.gguf   # the fast one (or pick it in the Assistant tab)
 DEFAULT_MODEL=${A7A_LLM_MODEL:-Qwen3-4B-Instruct-2507-Q4_0.gguf}
 # `a7a-llm build`: a llama.cpp release known to work here (tag of github.com/ggml-org/llama.cpp)
 BUILD_TAG=${A7A_LLM_BUILD_TAG:-b10816}
@@ -59,8 +67,11 @@ BUILD_TAG=${A7A_LLM_BUILD_TAG:-b10816}
 GET_URL=https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/a06e946bb6b655725eafa393f4a9745d460374c9/Qwen3-4B-Instruct-2507-Q4_0.gguf
 GET_SIZE=2375773280
 GET_SHA256=e0ba675d86ab277c61701c6793659b2ae801d95e3be791464c321e6fbf613be2
-PIDFILE=/run/user/$(id -u)/a7a-llm.pid
-GOVFILE=/run/user/$(id -u)/a7a-llm.gov
+# (the session's runtime directory: /run/user/<uid> wherever the panel, the voice listener or a log-in runs this; the
+# tests give their own)
+RUNDIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+PIDFILE=$RUNDIR/a7a-llm.pid
+GOVFILE=$RUNDIR/a7a-llm.gov
 
 usage() {
   cat <<EOF
@@ -76,7 +87,8 @@ a7a-llm - local LLM on the A7A
   a7a-llm chat [model]         one-off interactive chat in the terminal
   a7a-llm bench [model]        measure prompt + generation speed
 
-Env: A7A_LLM_MODEL THREADS CTX PORT HOST MODELS BIN
+Env: A7A_LLM_MODEL THREADS CTX KV PORT HOST MODELS BIN, and FROM_FILE (1 or 0: run the model from its file, or copy it;
+     by default only a model too big to copy runs from its file), MIN_HEADROOM (MB kept free), FORCE (1: start anyway)
 API: http://127.0.0.1:$PORT  (A7A_LLM_HOST=0.0.0.0 to reach it from other machines; the chat itself is the
 Assistant tab of a7a-panel)
 EOF
@@ -99,8 +111,52 @@ gov_restore() {
 }
 
 fa_for() {  # FA=(...): --flash-attn takes on/off/auto since llama.cpp b6325; older builds (Fedora 44 ships b6153) take it bare
-  FA=(--flash-attn auto)
+  # (on, not auto, with an 8-bit KV cache: a quantized V cache needs flash attention, and auto may decide against it)
+  if [ "$KV" = f16 ]; then FA=(--flash-attn auto); else FA=(--flash-attn on); fi
   "$BIN/$1" --help 2>&1 | grep -q -- "--flash-attn.*auto" || FA=(--flash-attn)
+}
+
+# What a model needs, and how it runs. Sets MSZ (model MB), AVAIL (MB available), REST (KV cache and server, MB),
+# MIN_HEADROOM, FROM_FILE (yes/no), NEED and HEADROOM (MB), and REFUSE (yes: not enough memory to start it).
+# A model too big to copy into memory beside the desktop runs from its file: llama.cpp's repacking (faster prompt
+# reading for Q4_0) copies the weights into memory the kernel cannot take back, which wedged the board twice with the
+# 9 GB Ling-mini-2.0 (2026-08-13: OOM kills at 10.0 and 7.5 GB anon, then a hard lockup). Without it (--no-repack) the
+# weights stay a view of the file, which the kernel drops and reads again as it needs room: slower when it must, never
+# out of memory for them. Measured 2026-12-07, Ling-mini-2.0 Q4_0 (9.4 GB) from the SD card, 2 threads, 8-bit KV:
+# writing 7.62 / 7.13 t/s at 636 / 1286 tokens of prompt (Qwen3-4B, copied: 3.18 / 2.38), reading 14.7-24.9 t/s,
+# 9.9 GB still available; the Assistant's questions 145 s and 19 s (Qwen3-4B 250 and 144). The first question after a
+# start is slow (the weights come off the card: 1.6 t/s reading). A7A_LLM_FROM_FILE=1 or 0 decides instead.
+memory_plan() {  # $1 the model file, $2 MB available (else what /proc/meminfo says: the tests give it)
+  MSZ=$(( $(stat -L -c %s "$1") / 1048576 ))     # (-L: a model linked into the folder is its file's size)
+  AVAIL=${2:-$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)}
+  # KV cache + server overhead: 700 MB covered 8192 tokens; a larger context reserves more a token for the 4B model
+  # (36 layers x 8 KV heads x 128 x K and V): 147 KB at 2 bytes (f16), 78 at q8_0 (34 bytes a block of 32), 294 at
+  # f32; another type is counted as f16 (more than it takes: the safe side)
+  case $KV in q8_0) KVKB=78 ;; f32) KVKB=294 ;; *) KVKB=147 ;; esac
+  REST=$(( 700 + (CTX > 8192 ? (CTX - 8192) * KVKB / 1000 : 0) ))
+  # Fitting exactly is not enough: the desktop keeps growing after the model loads
+  # (a browser tab is easily 500MB), and with no swap the board does not slow down,
+  # it wedges. Journal from the 2026-08-13 freeze: two OOM kills of llama-cli at
+  # 10.0GB and 7.5GB anon-rss, then a hard lockup. Demand real slack.
+  # 1200MB was measured to be too thin: with ~10.9GB available the 9.0GB Ling model
+  # cleared the check by a hair and then took the board down anyway (2026-08-13,
+  # second lockup of the day). The desktop, page cache and the server's own working
+  # set all grow AFTER the check passes, so the margin has to be genuinely large.
+  MIN_HEADROOM=${A7A_LLM_MIN_HEADROOM:-2000}
+  case $MIN_HEADROOM in ''|*[!0-9]*) MIN_HEADROOM=2000 ;; esac   # ("2G" read as no slack and copied a 9 GB model: review)
+  FROM_FILE=$(runs_from_file "$MSZ" "$AVAIL" "$REST" "$MIN_HEADROOM")
+  if [ "$FROM_FILE" = yes ]; then NEED=$REST; else NEED=$(( MSZ + REST )); fi
+  HEADROOM=$(( AVAIL - NEED ))
+  REFUSE=no
+  [ "$HEADROOM" -ge "$MIN_HEADROOM" ] || REFUSE=yes
+  # from its file the weights must still fit in the memory available (as the file's pages in memory): with less, every
+  # word reads them from the disk again and pushes the desktop's own programs out, the freeze where nothing is killed
+  # (review 2026-12-07; never run: the board had 9.9 GB for the 9.4 GB model)
+  if [ "$FROM_FILE" = yes ] && [ $(( MSZ + REST )) -gt "$AVAIL" ]; then REFUSE=yes; fi
+}
+runs_from_file() {  # $1 model MB, $2 available MB, $3 the rest MB, $4 headroom MB: yes when a copy would not leave it
+  case "${A7A_LLM_FROM_FILE:-}" in 1) echo yes; return ;; 0) echo no; return ;; esac
+  if [ $(( $2 - $1 - $3 )) -ge "$4" ]; then echo no; else echo yes; fi
 }
 
 pick() {  # resolve a model argument to a path
@@ -220,35 +276,34 @@ case "${1:-}" in
     # cache plus the desktop exceed RAM there is nowhere for the pressure to go and
     # the whole board wedges (it did, 2026-08-13, with the 8.8GB MoE + a desktop +
     # a second client). Refuse rather than freeze.
-    MSZ=$(( $(stat -c %s "$M") / 1048576 ))
-    AVAIL=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
-    # model + KV cache + server overhead: 700 MB covered 8192 tokens; a larger context reserves about 147 KB more a
-    # token for the 4B model (36 layers x 8 KV heads x 128 x K and V x 2 bytes), 1.2 GB more for 16384
-    NEED=$(( MSZ + 700 + (CTX > 8192 ? (CTX - 8192) * 147 / 1000 : 0) ))
-    HEADROOM=$(( AVAIL - NEED ))
-    # Fitting exactly is not enough: the desktop keeps growing after the model loads
-    # (a browser tab is easily 500MB), and with no swap the board does not slow down,
-    # it wedges. Journal from the 2026-08-13 freeze: two OOM kills of llama-cli at
-    # 10.0GB and 7.5GB anon-rss, then a hard lockup. Demand real slack.
-    # 1200MB was measured to be too thin: with ~10.9GB available the 9.0GB Ling model
-    # cleared the check by a hair and then took the board down anyway (2026-08-13,
-    # second lockup of the day). The desktop, page cache and the server's own working
-    # set all grow AFTER the check passes, so the margin has to be genuinely large.
-    MIN_HEADROOM=${A7A_LLM_MIN_HEADROOM:-2000}
-    if [ "$HEADROOM" -lt "$MIN_HEADROOM" ]; then
-      echo "REFUSING: $(basename "$M") needs ~${NEED}MB, only ${AVAIL}MB available"
-      echo "  -> ${HEADROOM}MB headroom, under the ${MIN_HEADROOM}MB minimum."
-      echo "  This board has NO SWAP: over-committing wedges it rather than slowing down."
+    memory_plan "$M"
+    if [ "$REFUSE" = yes ]; then
+      if [ "$FROM_FILE" = yes ]; then
+        echo "REFUSING: $(basename "$M") would run from its file, and even so needs its ${MSZ}MB in memory beside"
+        echo "  ~${REST}MB for the KV cache and the server: only ${AVAIL}MB available."
+        echo "  With less, every word reads it from the disk again and pushes the desktop's programs out: the board freezes."
+      else
+        echo "REFUSING: $(basename "$M") needs ~${NEED}MB, only ${AVAIL}MB available"
+        echo "  -> ${HEADROOM}MB headroom, under the ${MIN_HEADROOM}MB minimum."
+        echo "  This board has NO SWAP: over-committing wedges it rather than slowing down."
+      fi
       echo "  Options:"
-      echo "    - pick a smaller model:  a7a-llm list   (Qwen3-4B-Instruct-2507-Q4_0 is 2.3GB)"
       echo "    - close desktop apps and retry"
+      echo "    - pick a smaller model:  a7a-llm list   (Qwen3-4B-Instruct-2507-Q4_0 is 2.3GB)"
       echo "    - override:  A7A_LLM_FORCE=1 a7a-llm serve"
       [ -n "$A7A_LLM_FORCE" ] || { rm -f "$GOVFILE"; exit 1; }
       echo "  A7A_LLM_FORCE set - continuing anyway."
     fi
-    echo "  memory: model ${MSZ}MB, available ${AVAIL}MB, headroom ${HEADROOM}MB"
+    REPACK=()
+    if [ "$FROM_FILE" = yes ]; then
+      REPACK=(--no-repack)
+      echo "  memory: model ${MSZ}MB runs from its file (too big to copy beside the desktop: its weights stay on the disk"
+      echo "    and are read as needed; the first question after a start is slow), available ${AVAIL}MB, headroom ${HEADROOM}MB"
+    else
+      echo "  memory: model ${MSZ}MB, available ${AVAIL}MB, headroom ${HEADROOM}MB"
+    fi
     gov_set
-    echo "serving $(basename "$M")  gen-threads=$THREADS prompt-threads=$THREADS_BATCH ctx=$CTX port=$PORT"
+    echo "serving $(basename "$M")  gen-threads=$THREADS prompt-threads=$THREADS_BATCH ctx=$CTX kv=$KV port=$PORT"
     # Speculative decoding is OFF by default because it MEASURED SLOWER here
     # (draft-simple n=4: 2.17 tok/s vs 3.08 baseline) - the draft model competes for
     # the same two A76 cores. Note --spec-type: without it, -md is a silent no-op.
@@ -286,7 +341,7 @@ case "${1:-}" in
     [ -x "$BIN/llama-server" ] || { echo "llama-server is not installed: sudo dnf install llama-cpp"; gov_restore; exit 1; }
     fa_for llama-server
     nohup "$BIN/llama-server" -m "$M" -t "$THREADS" -tb "$THREADS_BATCH" -c "$CTX" \
-      -np 1 --jinja --host "$HOST" --port "$PORT" "${FA[@]}" \
+      -np 1 --jinja --host "$HOST" --port "$PORT" "${FA[@]}" -ctk "$KV" -ctv "$KV" "${REPACK[@]}" \
       "${LORA_ARGS[@]}" "${DRAFT_ARGS[@]}" \
       > /tmp/a7a-llm.log 2>&1 8>&- &
     echo $! > "$PIDFILE"
@@ -310,19 +365,34 @@ case "${1:-}" in
       echo "server: stopped"
     fi
     echo "context: $CTX tokens (from the next start)"
+    echo "kv cache: $KV (from the next start)"
     echo "governor: $(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor) (little) / $(cat /sys/devices/system/cpu/cpufreq/policy6/scaling_governor) (big A76)"
     echo "big-core freq: $(( $(cat /sys/devices/system/cpu/cpufreq/policy6/scaling_cur_freq) / 1000 )) MHz"
     ;;
   chat)
     M=$(pick "${2:-}")
+    memory_plan "$M"
+    if [ "$REFUSE" = yes ] && [ -z "$A7A_LLM_FORCE" ]; then
+      echo "not enough memory for $(basename "$M") (${AVAIL}MB available; a7a-llm serve says why): close desktop apps, or A7A_LLM_FORCE=1"
+      exit 1
+    fi
+    REPACK=(); [ "$FROM_FILE" = yes ] && REPACK=(--no-repack)
     fa_for llama-cli
     gov_set; trap gov_restore EXIT
-    "$BIN/llama-cli" -m "$M" -t "$THREADS" -c "$CTX" "${FA[@]}" -cnv
+    # (no -cnv: llama-cli of b10816 refuses it, and both it and Fedora's b6153 chat by themselves with a chat model)
+    "$BIN/llama-cli" -m "$M" -t "$THREADS" -c "$CTX" "${FA[@]}" -ctk "$KV" -ctv "$KV" "${REPACK[@]}"
     ;;
   bench)
     M=$(pick "${2:-}")
+    memory_plan "$M"
+    if [ "$FROM_FILE" = yes ]; then
+      # llama-bench has no --no-repack: it would copy the whole model into memory, as on 2026-08-13
+      echo "$(basename "$M") is too big to copy into memory, and llama-bench cannot run it from its file: measure it with"
+      echo "  a7a-llm serve $(basename "$M"), then ask the Assistant (it shows the speed of each answer)"
+      exit 1
+    fi
     gov_set; trap gov_restore EXIT
-    "$BIN/llama-bench" -m "$M" -t "$THREADS" -p 128 -n 64 -r 2
+    "$BIN/llama-bench" -m "$M" -t "$THREADS" -p 128 -n 64 -r 2 -fa 1 -ctk "$KV" -ctv "$KV"
     ;;
   *) usage ;;
 esac

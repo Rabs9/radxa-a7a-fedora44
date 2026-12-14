@@ -13,6 +13,16 @@ use std::path::Path;
 
 pub const DMC: &str = "/sys/class/devfreq/a020000.dmcfreq";
 pub const NPU: &str = "/sys/class/devfreq/3600000.npu";
+// Linux 7.x (the mainline kernels of a7a-linux-7.3) has no memory or NPU devfreq: the memory runs at the clock the boot
+// firmware trains, the NPU at vipcore's npu_mhz from its load, the GPU's top clock is pvrsrvkm's gpu_mhz with frequency
+// scaling below it, and there is no DSU module. a7a-clock keeps the choices for the next start in modprobe.d.
+pub const GPU_DF: &str = "/sys/class/devfreq/1800000.gpu";
+pub const GPU_PARAM: &str = "/sys/module/pvrsrvkm/parameters/gpu_mhz";
+pub const NPU_PARAM: &str = "/sys/module/vipcore/parameters/npu_mhz";
+pub const GPU_MODCONF: &str = "/etc/modprobe.d/a7a-gpu.conf";
+pub const NPU_MODCONF: &str = "/etc/modprobe.d/a7a-npu.conf";
+pub const GPU_OPPS: &str = "/proc/device-tree/opp-table-gpu";
+pub const NPU_STEPS: [u32; 3] = [492, 852, 1008];
 pub const POL_LITTLE: &str = "/sys/devices/system/cpu/cpufreq/policy0";
 pub const POL_BIG: &str = "/sys/devices/system/cpu/cpufreq/policy6";
 
@@ -32,6 +42,8 @@ pub struct Cluster {
     pub governor: String,
     pub governors: Vec<String>,
     pub steps: Vec<u32>,
+    /// the extreme steps past the tested top (a7a-clock cpu-extreme): cpufreq's boost frequencies, usable while boost is on
+    pub extreme: Vec<u32>,
     pub load: f32, // 0..1, the busiest core of the cluster
 }
 
@@ -46,6 +58,10 @@ pub struct Rate {
 
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
+    /// Linux 7.x runs (see GPU_DF): no memory or NPU devfreq, no DSU module
+    pub mainline: bool,
+    /// the NPU clock a7a-clock chose for the next start on Linux 7.x (modprobe.d)
+    pub npu_next: Option<u32>,
     pub little: Cluster,
     pub big: Cluster,
     pub ram: Rate,
@@ -55,6 +71,8 @@ pub struct Snapshot {
     pub mem_total_mb: u64,
     pub mem_avail_mb: u64,
     pub uptime_s: u64,
+    /// cpufreq's boost switch (a7a-clock cpu-extreme): None when the running tree has no extreme steps
+    pub boost: Option<bool>,
 }
 
 /// What `a7a-clock json` reports (root-only files).
@@ -68,6 +86,9 @@ pub struct Privileged {
     /// the over-bin rung dsu_dyn was loaded with (its oc_hz), in MHz: "with the load + 1352"
     pub dsu_rung_mhz: Option<u32>,
     pub boot_entry: String,
+    /// Linux 7.x: the GPU clock a7a-clock chose for the next start (modprobe.d), and the device tree's operating points
+    pub gpu_next: Option<u32>,
+    pub gpu_opps: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -89,8 +110,72 @@ pub struct Process {
     pub mine: bool, // its open files could be read (the user's own programs)
 }
 
+/// The board, under either kernel: the device tree names it (the vendor's 6.6 has the memory devfreq too). Until
+/// 2026-12-10 only the memory devfreq counted, so under Linux 7.3 the panel ran on its demo values.
 pub fn on_board() -> bool {
-    Path::new(DMC).exists() && Path::new(POL_BIG).exists()
+    Path::new(POL_BIG).exists()
+        && (Path::new(DMC).exists() || fs::read("/proc/device-tree/compatible").is_ok_and(|c| names_board(&c)))
+}
+
+fn names_board(compatible: &[u8]) -> bool {
+    compatible.split(|b| *b == 0).any(|c| c == b"radxa,cubie-a7a")
+}
+
+/// Linux 7 or later (a release such as "7.3.6-a7a73-t12"), as a7a-clock tells the kernels apart
+pub fn mainline() -> bool {
+    mainline_release(read("/proc/sys/kernel/osrelease").as_deref())
+}
+
+fn mainline_release(release: Option<&str>) -> bool {
+    release.and_then(|r| r.split('.').next()?.parse::<u32>().ok()).is_some_and(|major| major >= 7)
+}
+
+/// The value the last `options <module> ... <param>=<value>` line of a modprobe.d file gives, as a7a-clock reads it.
+fn modconf_value(text: &str, module: &str, param: &str) -> Option<u32> {
+    let mut v = None;
+    for l in text.lines() {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        if w.len() >= 3 && w[0] == "options" && w[1] == module {
+            for a in &w[2..] {
+                if let Some(x) = a.strip_prefix(param).and_then(|r| r.strip_prefix('=')) {
+                    v = x.parse().ok();
+                }
+            }
+        }
+    }
+    v
+}
+
+fn modconf(path: &str, module: &str, param: &str) -> Option<u32> {
+    read(path).and_then(|t| modconf_value(&t, module, param))
+}
+
+/// The NPU under Linux 7.x: the clock vipcore was loaded with (0 when it is not loaded), its three real steps
+fn npu_mainline() -> Rate {
+    let cur = read_u64(NPU_PARAM).unwrap_or(0) as u32;
+    Rate { cur, limit: cur, rates: NPU_STEPS.to_vec(), governor: String::new() }
+}
+
+/// The GPU's operating points in the running device tree (MHz, by clock): the clocks `a7a-clock gpu` takes on 7.x
+fn gpu_opps() -> Vec<u32> {
+    let mut v: Vec<u32> = fs::read_dir(GPU_OPPS)
+        .map(|d| {
+            d.flatten()
+                .filter_map(|e| {
+                    let b = fs::read(e.path().join("opp-hz")).ok()?;
+                    let hz = match b.len() {
+                        8 => u64::from_be_bytes(b[..8].try_into().ok()?),
+                        4 => u32::from_be_bytes(b[..4].try_into().ok()?) as u64,
+                        _ => return None,
+                    };
+                    Some((hz / 1_000_000) as u32)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort_unstable();
+    v.dedup();
+    v
 }
 
 pub fn image() -> Image {
@@ -131,7 +216,16 @@ fn related(policy: &str) -> Vec<usize> {
 
 fn cluster(policy: &str, prev: &CpuTimes, now: &CpuTimes) -> Cluster {
     let khz = |f: &str| read_u64(format!("{policy}/{f}")).map(|v| (v / 1000) as u32).unwrap_or(0);
-    let mut top = khz("cpuinfo_max_freq");
+    let list = |f: &str| -> Vec<u32> {
+        read(format!("{policy}/{f}"))
+            .map(|s| s.split_whitespace().filter_map(|x| x.parse::<u64>().ok()).map(|v| (v / 1000) as u32).collect())
+            .unwrap_or_default()
+    };
+    let (steps, extreme) = (list("scaling_available_frequencies"), list("scaling_boost_frequencies"));
+    // the top from the steps (the extreme ones while boost is on): once boost was on, this kernel never lowers
+    // cpuinfo_max_freq again (a7a-clock cpu_top, 2026-12-06)
+    let boost = read("/sys/devices/system/cpu/cpufreq/boost").is_some_and(|b| b.trim() == "1");
+    let mut top = steps.iter().chain(extreme.iter().filter(|_| boost)).copied().max().unwrap_or_else(|| khz("cpuinfo_max_freq"));
     if policy == POL_BIG {
         top = top.min(3000); // the table may list 3.2 GHz; the PLL gives 3.0 (docs/cpu-oc-findings.md)
     }
@@ -151,9 +245,8 @@ fn cluster(policy: &str, prev: &CpuTimes, now: &CpuTimes) -> Cluster {
         governors: read(format!("{policy}/scaling_available_governors"))
             .map(|s| s.split_whitespace().map(str::to_string).collect())
             .unwrap_or_default(),
-        steps: read(format!("{policy}/scaling_available_frequencies"))
-            .map(|s| s.split_whitespace().filter_map(|x| x.parse::<u64>().ok()).map(|v| (v / 1000) as u32).collect())
-            .unwrap_or_default(),
+        steps,
+        extreme,
         load,
     }
 }
@@ -177,7 +270,7 @@ pub fn temps() -> Vec<(String, f32)> {
         for z in zones {
             let p = z.path();
             if let (Some(name), Some(t)) = (read(p.join("type")), read_u64(p.join("temp"))) {
-                let name = name.trim_end_matches("_thermal_zone").trim_end_matches("_zone").to_string();
+                let name = name.trim_end_matches("_thermal_zone").trim_end_matches("_zone").trim_end_matches("-thermal").to_string(); // 7.x: cpub-thermal
                 v.push((name, t as f32 / 1000.0));
             }
         }
@@ -232,16 +325,20 @@ pub fn snapshot(prev: &CpuTimes, now: &CpuTimes) -> Snapshot {
             }
         }
     }
+    let ml = mainline();
     Snapshot {
+        mainline: ml,
+        npu_next: if ml { modconf(NPU_MODCONF, "vipcore", "npu_mhz") } else { None },
         little: cluster(POL_LITTLE, prev, now),
         big: cluster(POL_BIG, prev, now),
-        ram: rate(DMC),
-        npu: rate(NPU),
+        ram: if ml { Rate::default() } else { rate(DMC) },
+        npu: if ml { npu_mainline() } else { rate(NPU) },
         temps: temps(),
         power: power_profile(),
         mem_total_mb,
         mem_avail_mb,
         uptime_s: read("/proc/uptime").and_then(|s| s.split('.').next()?.parse().ok()).unwrap_or(0),
+        boost: read("/sys/devices/system/cpu/cpufreq/boost").map(|s| s.trim() == "1"),
     }
 }
 
@@ -256,11 +353,21 @@ fn dt_u32(path: &str) -> Option<u32> {
 /// The GPU's clock and rail, the L3 and the boot entry, from what a user may read.
 pub fn privileged() -> Privileged {
     let mut p = Privileged::default();
-    p.gpu_boot_mhz = dt_u32(GPU_DT).map(|hz| hz / 1_000_000);
-    p.gpu_mhz = p.gpu_boot_mhz;
+    if mainline() {
+        // the clock the driver runs now (heat steps it down) and the top it was loaded with
+        p.gpu_mhz = read_u64(format!("{GPU_DF}/cur_freq")).map(|hz| (hz / 1_000_000) as u32);
+        p.gpu_boot_mhz = read_u64(GPU_PARAM).map(|v| v as u32);
+        p.gpu_next = modconf(GPU_MODCONF, "pvrsrvkm", "gpu_mhz");
+        p.gpu_opps = gpu_opps();
+    } else {
+        p.gpu_boot_mhz = dt_u32(GPU_DT).map(|hz| hz / 1_000_000);
+        p.gpu_mhz = p.gpu_boot_mhz;
+    }
+    let ml = mainline();
     if let Ok(dir) = fs::read_dir("/sys/class/regulator") {
         for e in dir.flatten() {
-            if read(e.path().join("name")).is_some_and(|n| n.ends_with("dcdc4")) {
+            // the GPU rail: axp8191-dcdc4 on the vendor kernel, exactly vdd-gpu on Linux 7.x (no other PMIC's dcdc4)
+            if read(e.path().join("name")).is_some_and(|n| if ml { n == "vdd-gpu" } else { n.ends_with("dcdc4") }) {
                 p.gpu_mv = read(e.path().join("microvolts")).and_then(|v| v.parse::<u32>().ok()).map(|uv| uv / 1000);
             }
         }
@@ -271,7 +378,7 @@ pub fn privileged() -> Privileged {
         p.dsu_module = "dsu_oc".into();
         p.dsu_mhz = read("/sys/module/dsu_oc/parameters/freq").and_then(|v| v.parse::<u64>().ok()).map(|hz| (hz / 1_000_000) as u32);
     } else if loaded("dsu_dyn") {
-        p.dsu_module = "dsu_dyn".into(); // the rate follows the load: no single number
+        p.dsu_module = "dsu_dyn".into(); // the rate follows the load: its number now is root's (GpuStat::dsu_mhz)
         p.dsu_rung_mhz = rung_mhz(read("/sys/module/dsu_dyn/parameters/oc_hz"));
     } else {
         p.dsu_module = "none".into();
@@ -293,6 +400,26 @@ pub struct GpuStat {
     pub load_compute: Option<u32>,
     pub mem_mb: Option<u32>,
     pub hwr: Option<u32>,
+    /// the main interconnect's (NSI) and the memory bus's (MBUS) clocks in MHz, from the same root-only read (the CCU's
+    /// registers: the clock framework does not see a7a-clock's switches); also there without the GPU driver
+    pub nsi_mhz: Option<u32>,
+    pub mbus_mhz: Option<u32>,
+    /// NSI from every start: as chosen (a7a-clock nsi boot, 600 or 800) and as the running device tree has it (None
+    /// on a tree without the NSI node); they differ until the restart that applies a choice
+    pub nsi_boot: Option<u32>,
+    pub nsi_dt: Option<u32>,
+    /// NSI from every start as chosen for the vendor's 6.6 trees: on Linux 7.x it can differ from nsi_boot (800 for
+    /// 6.6 only), and the panel says so, since "600 (stock)" puts those back too
+    pub nsi_boot66: Option<u32>,
+    /// on the vendor's 6.6 kernel: 800 when it was chosen for the Linux 7.x trees too (a7a-clock nsi boot 800 --7x); the
+    /// 800 button then keeps that choice instead of withdrawing it
+    pub nsi_boot7x: Option<u32>,
+    /// the memory clock the boot firmware trains at power-on (a7a-clock ram-boot), when its boot0 checks
+    pub ram_boot: Option<u32>,
+    /// the memory PLL's clock now (the memory's clock; Linux 7.x has no devfreq for it)
+    pub ram_mhz: Option<u32>,
+    /// the L3 cache's (DSU's) clock now, from the clock framework's debugfs: dsu_dyn moves it with the load
+    pub dsu_mhz: Option<u32>,
 }
 
 /// The 3.5 mm jack's codec (2026-11-24). Radxa builds the board with an AC101 or an AC101B, and the packaged device
@@ -483,6 +610,15 @@ pub fn parse_gpu_stat(text: &str) -> GpuStat {
             "gpu_cdm" => g.load_compute = n,
             "gpu_mem_mb" => g.mem_mb = n,
             "hwr" => g.hwr = n,
+            "nsi_mhz" => g.nsi_mhz = n,
+            "mbus_mhz" => g.mbus_mhz = n,
+            "nsi_boot" => g.nsi_boot = n,
+            "nsi_dt" => g.nsi_dt = n,
+            "nsi_boot66" => g.nsi_boot66 = n,
+            "nsi_boot7x" => g.nsi_boot7x = n,
+            "ram_boot" => g.ram_boot = n,
+            "ram_mhz" => g.ram_mhz = n,
+            "dsu_mhz" => g.dsu_mhz = n,
             _ => {}
         }
     }
@@ -675,12 +811,14 @@ pub mod demo {
     pub fn snapshot(t: f32) -> Snapshot {
         let wave = |p: f32, a: f32, b: f32| a + (b - a) * (0.5 + 0.5 * (t * p).sin());
         Snapshot {
+            mainline: false,
+            npu_next: None,
             little: Cluster { cur: wave(0.7, 416.0, 2800.0) as u32 / 100 * 100, cap: 2800, top: 2800, governor: "schedutil".into(),
                               governors: vec!["schedutil".into(), "performance".into(), "powersave".into(), "ondemand".into()],
-                              steps: vec![416, 1014, 1196, 1794, 2000, 2400, 2800], load: wave(0.7, 0.05, 0.9) },
+                              steps: vec![416, 1014, 1196, 1794, 2000, 2400, 2800], extreme: vec![2900], load: wave(0.7, 0.05, 0.9) },
             big: Cluster { cur: wave(0.45, 780.0, 3000.0) as u32 / 100 * 100, cap: 3000, top: 3000, governor: "schedutil".into(),
                            governors: vec!["schedutil".into(), "performance".into()], steps: vec![408, 1014, 1508, 2200, 2600, 3000],
-                           load: wave(0.45, 0.02, 0.97) },
+                           extreme: vec![3100], load: wave(0.45, 0.02, 0.97) },
             ram: Rate { cur: 2136, limit: 2136, rates: vec![427, 854, 1220, 2136], governor: "performance".into() },
             npu: Rate { cur: 1008, limit: 1008, rates: vec![492, 852, 1008], governor: "performance".into() },
             temps: vec![("cpub".into(), wave(0.2, 38.0, 64.0)), ("cpul".into(), wave(0.25, 37.0, 55.0)),
@@ -689,19 +827,22 @@ pub mod demo {
             mem_total_mb: 11928,
             mem_avail_mb: wave(0.05, 6200.0, 9600.0) as u64,
             uptime_s: 4321 + t as u64,
+            boost: Some(false),
         }
     }
 
     pub fn privileged(t: f32) -> Privileged {
         Privileged { gpu_mhz: Some(1008), gpu_boot_mhz: Some(1008), gpu_mv: Some(800),
                      dsu_mhz: Some(if (t * 0.4).sin() > 0.0 { 1274 } else { 780 }), dsu_module: "dsu_dyn".into(),
-                     dsu_rung_mhz: None, boot_entry: "fedora-6.6.98-a7a.202609091931".into() }
+                     dsu_rung_mhz: None, boot_entry: "fedora-6.6.98-a7a.202609091931".into(), gpu_next: None, gpu_opps: Vec::new() }
     }
 
     pub fn gpu(t: f32) -> GpuStat {
         let load = (38.0 + 30.0 * (t * 0.5).sin() + 8.0 * (t * 1.7).sin()).clamp(0.0, 100.0) as u32;
         GpuStat { load: Some(load), load_3d: Some(load.saturating_sub(4)), load_geom: Some(load / 3), load_compute: Some(0),
-                  mem_mb: Some((420.0 + 300.0 * (0.5 + 0.5 * (t * 0.3).sin())) as u32), hwr: Some(0) }
+                  mem_mb: Some((420.0 + 300.0 * (0.5 + 0.5 * (t * 0.3).sin())) as u32), hwr: Some(0),
+                  nsi_mhz: Some(800), mbus_mhz: Some(600), nsi_boot: Some(800), nsi_dt: Some(800), nsi_boot66: Some(800), nsi_boot7x: None,
+                  ram_boot: Some(2136), ram_mhz: Some(2136), dsu_mhz: Some(if (t * 0.4).sin() > 0.0 { 1274 } else { 1040 }) }
     }
 
     pub fn processes(t: f32) -> Vec<Process> {
@@ -723,6 +864,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn linux_7_is_told_from_the_vendor_kernel_by_its_release() {
+        assert!(mainline_release(Some("7.3.6-a7a73-t12")));
+        assert!(mainline_release(Some("12.1.0")));
+        assert!(!mainline_release(Some("6.6.98-a7a.202612012026")));
+        assert!(!mainline_release(Some("")));
+        assert!(!mainline_release(None));
+    }
+
+    #[test]
+    fn the_board_is_named_in_its_device_tree_under_either_kernel() {
+        assert!(names_board(b"radxa,cubie-a7a\0allwinner,sun60i-a733\0"));
+        assert!(names_board(b"radxa,cubie-a7a\0arm,sun60iw2p1\0"));
+        assert!(!names_board(b"radxa,cubie-a7z\0allwinner,sun60i-a733\0"));
+        assert!(!names_board(b"xradxa,cubie-a7a\0"));
+    }
+
+    #[test]
+    fn a_modprobe_option_is_read_as_a7a_clock_writes_it() {
+        let t = "# The GPU's top clock on Linux 7.x (a7a-clock gpu).\n# Written by a7a-clock.\noptions pvrsrvkm gpu_mhz=1104\n";
+        assert_eq!(modconf_value(t, "pvrsrvkm", "gpu_mhz"), Some(1104));
+        assert_eq!(modconf_value(t, "vipcore", "npu_mhz"), None);
+        assert_eq!(modconf_value("options pvrsrvkm gpu_governor=performance gpu_mhz=800\noptions pvrsrvkm gpu_mhz=1152\n", "pvrsrvkm", "gpu_mhz"), Some(1152));
+        assert_eq!(modconf_value("options pvrsrvkm gpu_mhz_x=1\n#options pvrsrvkm gpu_mhz=800\n", "pvrsrvkm", "gpu_mhz"), None);
+    }
+
+    #[test]
     fn the_wifi_link_as_iw_prints_it() {
         let mut w = Wifi::default();
         parse_iw_link("Connected to 02:11:22:33:44:55 (on wlan0)\n\tSSID: home\n\tfreq: 5805.0\n\tsignal: -72 dBm\n\trx bitrate: 68.0 MBit/s 80MHz HE-MCS 1\n\ttx bitrate: 72.0 MBit/s 80MHz HE-MCS 1 HE-NSS 1\n", &mut w);
@@ -742,7 +909,15 @@ mod tests {
                    (Some(37), Some(35), Some(12), Some(4), Some(330), Some(3)));
         // no driver, no sudo: nothing printed, nothing known
         let g = parse_gpu_stat("");
-        assert!(g.load.is_none() && g.hwr.is_none() && g.mem_mb.is_none());
+        assert!(g.load.is_none() && g.hwr.is_none() && g.mem_mb.is_none() && g.nsi_mhz.is_none());
+        // the bus clocks come first, and alone on a boot without the GPU driver
+        let g = parse_gpu_stat("nsi_mhz=800\nmbus_mhz=600\nnsi_boot=800\nnsi_dt=600\nram_mhz=2136\nnsi_boot66=800\n");
+        assert_eq!(g.nsi_boot66, Some(800));
+        assert_eq!(parse_gpu_stat("nsi_boot=800\nnsi_boot7x=800\n").nsi_boot7x, Some(800));
+        assert_eq!(parse_gpu_stat("nsi_boot=800\ndsu_mhz=1274\n").dsu_mhz, Some(1274));
+        assert_eq!(g.dsu_mhz, None);
+        assert_eq!(g.ram_mhz, Some(2136));
+        assert_eq!((g.nsi_mhz, g.mbus_mhz, g.nsi_boot, g.nsi_dt, g.load), (Some(800), Some(600), Some(800), Some(600), None));
     }
 
     #[test]

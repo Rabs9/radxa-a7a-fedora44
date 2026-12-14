@@ -1,0 +1,33 @@
+a7a-fedora: thermal: step_wise: a fan curve's steps switch with the trip's hysteresis
+
+Linux 6.6's step_wise judges a trip by 'temperature >= trip' alone and releases an instance only on a falling
+reading, so the device tree's hysteresis does nothing (it was used only for set_trips, which this sensor lacks): a
+fan-curve step (an active trip mapped to one state, <&fan k k>) went off at the first falling reading under the
+trip and on at the next one above it, and the fan hunted between two speeds every poll. Such a step is now on from
+the trip's temperature until the zone is below it by the hysteresis. Every other trip and map is stepped as before
+(the vendor's NO_LIMIT fan map, the passive CPU and GPU maps). Review of 2026-12-01.
+
+--- a/drivers/thermal/gov_step_wise.c
++++ b/drivers/thermal/gov_step_wise.c
+@@ -102,7 +102,20 @@
+ 			continue;
+ 
+ 		old_target = instance->target;
+-		instance->target = get_target_state(instance, trend, throttle);
++		/*
++		 * a7a: one step of a fan curve, an active trip mapped to one state of its cooling device (<&fan k k>):
++		 * on from the trip's temperature, off only once the zone is below it by the trip's hysteresis, whatever
++		 * the trend. Without this the step went off at the first falling reading under the trip and on at the
++		 * next one above it (the fan hunted between two speeds every poll), and a step under a higher one
++		 * stayed on until some later reading fell. Every other trip and map is stepped as before.
++		 */
++		if (trip->type == THERMAL_TRIP_ACTIVE && instance->lower == instance->upper)
++			instance->target = (tz->temperature >= trip->temperature ||
++					    (instance->initialized && instance->target != THERMAL_NO_TARGET &&
++					     tz->temperature > trip->temperature - trip->hysteresis)) ?
++					   instance->upper : THERMAL_NO_TARGET;
++		else
++			instance->target = get_target_state(instance, trend, throttle);
+ 		dev_dbg(&instance->cdev->device, "old_target=%d, target=%d\n",
+ 					old_target, (int)instance->target);
+ 

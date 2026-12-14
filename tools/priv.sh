@@ -196,6 +196,15 @@ for i in range(0,len(d),128):
     partprobe "$dev" 2>/dev/null || true
     dd if="$OUT/sd-firmware-region.img" of="$dev" bs=512 skip=34 seek=34 count=$((32768-34)) conv=fsync,notrunc status=none
     cmp -i 17408 -n $((16777216-17408)) "$OUT/sd-firmware-region.img" "$dev" && echo "firmware region restored and verified (sectors 34-32767)" || die "verification failed" ;;
+  check-card)       # check-card <device>   (read-only, after flash + grow-rootfs: the GPT and the ext4 of partition 3 as the card
+                    #  holds them. The partition-table and resize writes after flash's own check are buffered and were not
+                    #  verified; on the laptop's kernel 7.3.4 buffered writes to the card reader came out wrong, 2026-12-12)
+    dev=$1; [[ "$dev" =~ ^/dev/(sd[a-z]|mmcblk[0-9]+)$ ]] || die "not a whole disk: $dev"; [ -b "$dev" ] || die "no such device"
+    rm=$(cat "/sys/block/$(basename "$dev")/removable" 2>/dev/null || echo 0); [ "$rm" = 1 ] || die "$dev is not removable"
+    grep -q "^$dev" /proc/mounts && die "$dev has mounted partitions"; part="${dev}3"; [[ "$dev" == /dev/mmcblk* ]] && part="${dev}p3"
+    blockdev --flushbufs "$dev"; blockdev --flushbufs "$part"
+    out=$(sfdisk --verify "$dev" 2>&1) && rc=0 || rc=$?; printf '%s\n' "$out" | tail -3; echo "sfdisk verify exit $rc"
+    out=$(e2fsck -f -n "$part" 2>&1) && rc=0 || rc=$?; printf '%s\n' "$out" | tail -6; echo "e2fsck exit $rc (0 = clean; -n never writes)" ;;
   fsck-rootfs)      # fsck-rootfs <device>   (e2fsck -f -y on partition 3 after a crash; the card must not be mounted)
     dev=$1; [[ "$dev" =~ ^/dev/(sd[a-z]|mmcblk[0-9]+)$ ]] || die "not a whole disk: $dev"; [ -b "$dev" ] || die "no such device"
     grep -q "^$dev" /proc/mounts && die "$dev has mounted partitions"; part="${dev}3"; [[ "$dev" == /dev/mmcblk* ]] && part="${dev}p3"
@@ -235,12 +244,18 @@ for i in range(0,len(d),128):
     findmnt -n -o SOURCE / | grep -q "$(basename "$dev")" && die "$dev holds the root filesystem"
     size=$(blockdev --getsize64 "$dev"); isz=$(stat -c %s "$img"); [ "$size" -ge "$isz" ] || die "device smaller than image"
     # erase what the image will not overwrite of the old layout: the backup GPT at the end of the card
-    dd if=/dev/zero of="$dev" bs=1M seek=$(( size / 1048576 - 1 )) count=1 conv=fsync status=none; echo "old backup GPT at the end of the card zeroed"
-    dd if="$img" of="$dev" bs=4M status=progress conv=fsync; sync
+    # Writes go around the page cache (oflag=direct). 2026-12-12, laptop kernel 7.3.4: three buffered flashes through the
+    # USB card reader, two different cards, each left whole 120 KiB write commands wrong on the card (the data 64 KiB
+    # off, then 64 KiB of unrelated memory); every flash on kernel 7.2.6 had verified.
+    # (the card's last 2048 sectors exactly: a card need not be a whole number of MiB)
+    dd if=/dev/zero of="$dev" bs=512 seek=$(( size / 512 - 2048 )) count=2048 oflag=direct conv=fsync status=none; echo "old backup GPT at the end of the card zeroed"
+    dd if="$img" of="$dev" bs=4M status=progress oflag=direct conv=fsync; sync
+    # the check must read the card, not what the page cache still holds of it
+    blockdev --flushbufs "$dev"
     cmp -n "$isz" "$img" "$dev" && echo "verified $isz bytes" || die "verification failed"
     # the image's backup GPT sits at the image's end; move it to the card's end so the table matches the card (and p3 can be grown)
     if sfdisk --relocate gpt-bak-std "$dev" >/dev/null 2>&1; then echo "backup GPT relocated to the end of the card"; else echo "backup GPT not relocated (sfdisk --relocate unsupported)"; fi
     for n in 2 3; do t=$(sfdisk --part-type "$dev" $n 2>/dev/null | tr a-f A-F); [ "$t" = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B" ] || { sfdisk -q --no-reread --part-type "$dev" $n C12A7328-F81F-11D2-BA4B-00A0C93EC93B && echo "p$n type was $t: set to EFI System (U-Boot only scans EFI-typed partitions)"; }; done
     partprobe "$dev" 2>/dev/null || true; sfdisk -l "$dev" 2>/dev/null | grep -E "^/dev|^Disk /dev" ;;
-  *) die "unknown operation '$op' (loop-attach loop-detach mkfs mount umount copy-root copy-system trim install-payload copy-dir write-file chroot-run dd-firmware inspect read-card restore-firmware fsck-rootfs flash grow-rootfs boot-type)" ;;
+  *) die "unknown operation '$op' (loop-attach loop-detach mkfs mount umount copy-root copy-system trim install-payload copy-dir write-file chroot-run dd-firmware inspect read-card restore-firmware check-card fsck-rootfs flash grow-rootfs boot-type)" ;;
 esac
